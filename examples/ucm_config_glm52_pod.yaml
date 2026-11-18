@@ -22,4 +22,4 @@ ucm_connectors:
       shm_partition_enable: false
 
 # Direct mode packs only real MLA/indexer tensors, including shared-indexer layers.
-use_layerwise: true
+use_layerwise: false

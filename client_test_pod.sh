@@ -74,7 +74,7 @@ if [[ -z "${TRACE_FILE:-}" ]]; then
     if [[ -f "$TRACE_DIR/hot_prefix_4k_64_s7.jsonl" ]]; then
       TRACE_FILE="$TRACE_DIR/hot_prefix_4k_64_s7.jsonl"
     else
-      TRACE_FILE="$TRACE_DIR/glm52_prefix_4k_replay.jsonl"
+      TRACE_FILE="$TRACE_DIR/hot_prefix_4k_64_s7.jsonl"
     fi
   elif [[ -f "$TRACE_DIR/syfi_coding_small_64k_replay.jsonl" ]]; then
     TRACE_FILE="$TRACE_DIR/syfi_coding_small_64k_replay.jsonl"
@@ -167,16 +167,42 @@ stop_server() {
 
 # ---------------- 服务健康检查 ----------------
 echo "==> [1/3] 检查服务 http://$HOST:$PORT （/health 与 /v1/models）"
-for i in $(seq 1 60); do
+# server_test_pod.sh 有等待 NPU 空闲的逻辑（npu-smi 检查 + kv 缓存清理），端口就绪可能要等较久。
+# 总等待预算 = 前 300s 每 5s 一查（与旧版一致），之后按 15s 一查直到 WAIT_NPU_FREE_SEC；
+# WAIT_NPU_FREE_SEC=0 保持旧的 300s 快速探测；仅 HOST 为本机时启用长等待，远端 server 不归本脚本管。
+WAIT_NPU_FREE_SEC="${WAIT_NPU_FREE_SEC:-900}"
+if [[ ! "$WAIT_NPU_FREE_SEC" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: WAIT_NPU_FREE_SEC 必须为非负整数（秒）" >&2
+  exit 1
+fi
+FAST_ROUNDS=60   # 60 × 5s = 300s 快速期
+if [[ "$WAIT_NPU_FREE_SEC" -le 300 || "$HOST" != "127.0.0.1" && "$HOST" != "localhost" ]]; then
+  PROBE_ROUNDS=$FAST_ROUNDS
+else
+  PROBE_ROUNDS=$(( FAST_ROUNDS + (WAIT_NPU_FREE_SEC - 300 + 14) / 15 ))
+fi
+READY=0
+for i in $(seq 1 "$PROBE_ROUNDS"); do
   if curl -s --max-time 3 "http://$HOST:$PORT/health" >/dev/null 2>&1; then
+    READY=1
     break
   fi
-  if [[ $i -eq 60 ]]; then
-    echo "ERROR: 服务 $HOST:$PORT 不可用（先在另一个终端运行 ./server_test_pod.sh）" >&2
-    exit 1
+  if [[ $i -lt $PROBE_ROUNDS ]]; then
+    if [[ $i -le $FAST_ROUNDS ]]; then
+      sleep 5
+    else
+      # 每 20 轮（约 5 分钟）打印一次等待进度
+      if (( (i - FAST_ROUNDS) % 20 == 0 )); then
+        echo "    端口未就绪，已等待约 $(( 300 + (i - FAST_ROUNDS) * 15 )) 秒（server 可能在等 NPU 空闲），继续等待…"
+      fi
+      sleep 15
+    fi
   fi
-  sleep 5
 done
+if [[ $READY -ne 1 ]]; then
+  echo "ERROR: 服务 $HOST:$PORT 在 ${WAIT_NPU_FREE_SEC}s（WAIT_NPU_FREE_SEC）内不可用（先在另一个终端运行 ./server_test_pod.sh）" >&2
+  exit 1
+fi
 MODELS_JSON=$(curl -fsS --max-time 10 "http://$HOST:$PORT/v1/models")
 SERVER_MAX_MODEL_LEN=$(jq -er --arg model "$MODEL" \
   '.data[] | select(.id == $model) | .max_model_len | select(type == "number" and . > 0)' <<< "$MODELS_JSON") || {

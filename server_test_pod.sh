@@ -21,12 +21,20 @@
 #   --msprof-type TYPE    db（默认，只导出统一 db，文件少）或 text（额外导出 mindstudio_profiler_output，文件多且大）。
 #   --msprof 默认同时开启 --msproftx=on，采集 UCM 的 mstx 区间（名称前缀 ucm.）；
 #   如不需要，设 MSPROF_MSTX=0。
+#   --msprof-mstx-only（或 MSPROF_MSTX_ONLY=1）：只保留 mstx 打点——关闭默认开启的
+#   --ai-core/--task-time/--ascendcl，并用 --mstx-domain-include=default 锁定 UCM 域。
+#   db 体积降几个量级，但看不到算子/task 时序/ACL 数据（仅主机侧 mstx 时间线）。
+#   mstx-only 模式还会自动拉起 scripts/build_mstx_view.sh --watch：采集结束后
+#   1) 拼装 Insight 可导入的 mstx 视图目录 <msprof输出>_mstx_view（每 TP rank 一条
+#      泳道，host-only 秒级导出 + 设备号修正）；2) 杀掉 msprof 的后续设备解析
+#      （每 rank ~99 分钟，对 mstx 分析无用）。日志: <msprof输出>.mstx_view.log
 #
 # 环境变量覆盖（例如同时起一个 "plus" 对比实例）：
 #   DEVICES=1,3,5,7 PORT=7880 CACHE_DIR=~/ucm-cache/test-plus ./server_test_pod.sh
 #   NPU_BUSY_RETRY_SECONDS=1800 NPU_BUSY_MAX_RETRIES=0 KILL_ORPHANS=0 ./server_test_pod.sh
 #   MSPROF=1 MSPROF_OUTPUT=/root/prof/vllm ./server_test_pod.sh
 #   MSPROF_EXTRA_ARGS="--aic-metrics=MemoryAccess" MSPROF=1 ./server_test_pod.sh
+#   MSPROF=1 --msprof --msprof-mstx-only            # 等价 MSPROF_MSTX_ONLY=1，只留 ucm.* 打点
 #   MAX_MODEL_LEN=32768 MAX_NUM_SEQS=4 ./server_test_pod.sh
 #   默认 GLM-5.2-W4A8：TP8 + EP，8K 上下文，单序列，eager，无 MTP/C8。
 
@@ -69,9 +77,13 @@ MSPROF_DELAY="${MSPROF_DELAY:-}"
 MSPROF_TYPE="${MSPROF_TYPE:-db}"
 MSPROF_MSTX="${MSPROF_MSTX:-1}"
 MSPROF_EXTRA_ARGS="${MSPROF_EXTRA_ARGS:-}"
+# MSPROF_MSTX_ONLY=1：只保留 mstx 打点（ucm.* 区间），关掉默认开启的设备/算子数据源
+# （--ai-core/--task-time/--ascendcl），并把 mstx 域锁定为 default（UCM 全部走 default domain）。
+# db 体积从 GB 级降几个量级；代价：无算子/task 时序/ACL 数据，仅主机侧 mstx 时间线。
+MSPROF_MSTX_ONLY="${MSPROF_MSTX_ONLY:-1}"
 
 usage() {
-  echo "Usage: $0 [--ucm on|off] [--msprof [--msprof-dir DIR] [--msprof-duration SEC] [--msprof-delay SEC] [--msprof-type text|db]]"
+  echo "Usage: $0 [--ucm on|off] [--msprof [--msprof-dir DIR] [--msprof-duration SEC] [--msprof-delay SEC] [--msprof-type text|db] [--msprof-mstx-only]]"
 }
 
 # Port check that works with or without iproute2/net-tools (pods often ship neither `ss` nor `netstat`).
@@ -159,6 +171,10 @@ while [[ $# -gt 0 ]]; do
       fi
       MSPROF_TYPE="$2"
       shift 2
+      ;;
+    --msprof-mstx-only)
+      MSPROF_MSTX_ONLY=1
+      shift
       ;;
     -h|--help)
       usage
@@ -554,6 +570,16 @@ if [[ "$MSPROF" == "1" ]]; then
   if [[ "$MSPROF_MSTX" == "1" && "$MSPROF_EXTRA_ARGS" != *"--msproftx"* ]]; then
     MSPROF_ARGS+=(--msproftx=on)
   fi
+  # 最小化采集：关掉三个默认开启的数据源 + 域过滤；EXTRA_ARGS 中已写同名参数时以用户为准。
+  if [[ "$MSPROF_MSTX_ONLY" == "1" ]]; then
+    echo "    mstx-only 模式：关闭 ai-core/task-time/ascendcl，mstx 域锁定 default（仅保留 ucm.* 打点）"
+    for _opt in --ai-core=off --task-time=off --ascendcl=off --mstx-domain-include=default; do
+      _key="${_opt%%=*}"
+      if [[ "$MSPROF_EXTRA_ARGS" != *"$_key"* ]]; then
+        MSPROF_ARGS+=("$_opt")
+      fi
+    done
+  fi
   if [[ -n "$MSPROF_EXTRA_ARGS" ]]; then
     read -r -a _msprof_extra <<< "$MSPROF_EXTRA_ARGS"
     MSPROF_ARGS+=("${_msprof_extra[@]}")
@@ -580,15 +606,15 @@ else
   MODEL_ARGS+=(--additional-config '{"enable_cpu_binding": false}')
 fi
 if [[ "$(basename "${MODEL%/}")" == GLM-5.2-w4a8 ]]; then
-  DEFAULT_MAX_MODEL_LEN=8192
+  DEFAULT_MAX_MODEL_LEN=65536
   # 只使用 checkpoint 自带的 shared-indexer 配置；不覆盖 index_topk_freq/offset。
   # W4A8 权重量化与 C8 KV 量化独立；首轮使用 auto KV dtype，不启用 MTP。
   export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
   export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-200}"
   export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
   MODEL_ARGS+=(--quantization ascend --enable-expert-parallel
-    --max-num-seqs "${MAX_NUM_SEQS:-1}"
-    --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-2048}"
+    --max-num-seqs "${MAX_NUM_SEQS:-8}"
+    --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-8192}"
     --enable-chunked-prefill --kv-cache-dtype auto)
 else
   if [[ -n "${MAX_NUM_SEQS:-}" ]]; then
@@ -607,13 +633,28 @@ VLLM_CMD=(
   vllm serve "$MODEL"
   --served-model-name "$MODEL"
   --max-model-len "${MAX_MODEL_LEN:-$DEFAULT_MAX_MODEL_LEN}"
-  --tensor-parallel-size "$TP" --gpu_memory_utilization "${GPU_MEMORY_UTILIZATION:-0.9}"
-  --block_size 128 --trust-remote-code --port "$PORT" --enforce-eager
+  --tensor-parallel-size "$TP" --gpu_memory_utilization "${GPU_MEMORY_UTILIZATION:-0.92}"
+  --block_size 128 --trust-remote-code --port "$PORT"
+  --compilation-config '{"cudagraph_mode":"PIECEWISE"}'
   "${MODEL_ARGS[@]}"
   "${UCM_ARGS[@]}"
 )
 
 if [[ "$MSPROF" == "1" ]]; then
+  # mstx-only 轮次：拉起 detached 监视进程。采集结束（每个 PROF 目录出现 host/end_info）
+  # 后自动拼装 Insight 可导入的 mstx 视图目录（<MSPROF_OUTPUT>_mstx_view，每 TP rank
+  # 一条泳道），随后杀掉 msprof 进程树——mstx 时间线只需要 host 侧数据，msprof 余下的
+  # 逐 rank 设备解析（每目录 ~99 分钟，8 rank ≈ 13 小时）对 mstx 分析纯属浪费。
+  # 监视进程必须脱离本 shell（nohup + setsid，本脚本马上被 exec msprof 替换）。
+  if [[ "$MSPROF_MSTX_ONLY" == "1" ]]; then
+    WATCH_LOG="$MSPROF_OUTPUT.mstx_view.log"
+    setsid nohup bash "$REPO/scripts/build_mstx_view.sh" \
+      --watch --msprof-dir "$MSPROF_OUTPUT" --tp "$TP" --kill-msprof \
+      > "$WATCH_LOG" 2>&1 < /dev/null &
+    disown 2>/dev/null || true
+    echo "==> mstx 视图监视已启动: scripts/build_mstx_view.sh --watch (日志 $WATCH_LOG)"
+    echo "    采集结束后自动生成 ${MSPROF_OUTPUT}_mstx_view 并终止 msprof 的设备解析"
+  fi
   echo "==> exec under msprof (${MSPROF_ARGS[*]})"
   exec msprof "${MSPROF_ARGS[@]}" "${VLLM_CMD[@]}"
 fi

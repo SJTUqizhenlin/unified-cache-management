@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# run_bench_5traces.sh — 一键串行跑 5 组压测：同一套 server 参数（msprof 采集，
+# --msprof-delay 2000 --msprof-duration 200），client 依次回放 5 个 hot_prefix trace，
+# 每组产出：benchmark 指标快照 + server 日志 + msprof 目录 + mstx 视图目录。
+#
+# 轮次设计：
+#   server 每轮重启（参数完全一致；默认每轮清空 UCM 磁盘缓存 = 冷启动基线，
+#   设 KEEP_CACHE=1 可保留）。每轮 msprof 输出目录独立：
+#       $PROF_BASE/round_<i>_<trace短名>/            （msprof 采集）
+#       $PROF_BASE/round_<i>_<trace短名>_mstx_view   （Insight 可导入视图，自动生成）
+#   client 每轮用 client_test_pod.sh --replay-only --stop-server（server 停止由
+#   client 收尾；msprof 的 mstx 视图由 server 脚本拉起的监视进程在采集窗口结束时
+#   自动拼装并杀掉设备解析——见 scripts/build_mstx_view.sh）。
+#
+# 五个 trace（TRACE_DIR 下须已存在）：
+#   hot_prefix_4k_64_s7            64 请求 x 4096 tok
+#   hot_prefix_8k_128_s15_burst0   128 请求 x 8192 tok（burst）
+#   hot_prefix_16k_128_s31_burst0  128 请求 x 16384 tok（burst）
+#   hot_prefix_32k_128_s63_burst0  128 请求 x 32768 tok（burst）
+#   hot_prefix_64k_128_s127_burst0 128 请求 x 65536 tok（burst）
+#   （burst0 trace 时间戳全为 0，实际节奏由 MAX_CONCURRENCY 与服务端算力决定；
+#    参考：并发 1 时 8k/16k 轮回放约 50-60 分钟，5 轮全程约 6-8 小时）
+#
+# 用法：
+#   ./run_bench_5traces.sh                     # 全部 5 轮
+#   ./run_bench_5traces.sh --rounds 16k,4k     # 只跑指定轮（短名或序号 1-9）
+#   ./run_bench_5traces.sh --dry-run           # 只打印将执行的轮次
+#
+# 环境变量（透传给 server/client 脚本，全部可选）：
+#   PORT / MODEL / DEVICES / CACHE_DIR / KEEP_CACHE / MAX_CONCURRENCY /
+#   GPU_MEMORY_UTILIZATION / MSPROF_DELAY（默认 2000）/ MSPROF_DURATION（默认 200）
+#   WAIT_NPU_FREE_SEC（client 健康检查总预算，默认 1800s；TP8+msprof 冷启动实测 ~882s）
+#
+# 换模型：MODEL=/mnt/model/XXX ./run_bench_5traces.sh（server/client 同步切换；
+#   注意 server_test_pod.sh 的量化/chunked-prefill 参数只对 GLM-5.2-w4a8 自动启用，
+#   其它模型如需同等参数用 MAX_NUM_SEQS/MAX_NUM_BATCHED_TOKENS env 显式给）
+#
+# 结果（每轮结束打印，最后输出总表）：
+#   $RESULTS_BASE（默认 ~/ucm-bench/<时间戳>/）：
+#     round_<i>_<trace>/metrics.xlsx     该轮 benchmark 指标快照
+#     round_<i>_<trace>/server_*.log     该轮 server 完整 stdout/stderr
+#     round_<i>_<trace>/replay.log       该轮 client/回放完整输出
+#     summary.md / summary.tsv           五组数据总表
+
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+PORT="${PORT:-7780}"
+TRACE_DIR="${TRACE_DIR:-/workspace-genet/Downloads}"
+PROF_BASE="${PROF_BASE:-$HOME/ucm-prof/$PORT/bench_$(date +%Y%m%d_%H%M%S)}"
+RESULTS_BASE="${RESULTS_BASE:-$HOME/ucm-bench/$(date +%Y%m%d_%H%M%S)}"
+MSPROF_DELAY="${MSPROF_DELAY:-2000}"
+MSPROF_DURATION="${MSPROF_DURATION:-200}"
+WAIT_VIEW_SECS="${WAIT_VIEW_SECS:-900}"   # 每轮结束后等 mstx 视图生成的最长时间
+WAIT_NPU_FREE_SEC="${WAIT_NPU_FREE_SEC:-1800}"  # client 健康检查总预算（TP8+msprof 冷启动实测 ~882s）
+MODEL="${MODEL:-/mnt/model/GLM-5.2-w4a8}"  # 透传 server/client（换模型示例：MODEL=/mnt/model/XXX ./run_bench_5traces.sh）
+
+# 轮次定义：短名|trace 文件名
+# 命中长度变体系列（均 32k/128 请求，input 32768 tok 不变，共享前缀块递减、
+# 每请求独有尾部块递增；t 短名 = 每请求独有 token 数）：
+#   t512  = 63 共享 + 1 独有块（≡ 原 s63）
+#   t1024 = 62 共享 + 2 独有块
+#   t2048 = 60 共享 + 4 独有块
+#   t4096 = 56 共享 + 8 独有块
+TRACE_LIST=(
+  "4k|hot_prefix_4k_64_s7.jsonl"
+  "8k|hot_prefix_8k_128_s15_burst0.jsonl"
+  "16k|hot_prefix_16k_128_s31_burst0.jsonl"
+  "32k|hot_prefix_32k_128_s63_burst0.jsonl"
+  "64k|hot_prefix_64k_128_s127_burst0.jsonl"
+  "t512|hot_prefix_32k_128_t512_burst0.jsonl"
+  "t1024|hot_prefix_32k_128_t1024_burst0.jsonl"
+  "t2048|hot_prefix_32k_128_t2048_burst0.jsonl"
+  "t4096|hot_prefix_32k_128_t4096_burst0.jsonl"
+)
+
+# ---------------- 参数解析 ----------------
+ROUNDS=""
+DRY_RUN=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --rounds) ROUNDS="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//' | sed -n '1,40p'; exit 0 ;;
+    *) echo "Error: unknown argument '$1' (supported: --rounds LIST | --dry-run)" >&2; exit 2 ;;
+  esac
+done
+
+log()  { echo "[$(date '+%m-%d %H:%M:%S')] $*"; }
+fail() { echo "[$(date '+%m-%d %H:%M:%S')] ERROR: $*" >&2; exit 1; }
+
+port_in_use() {
+  python3 - "$1" <<'PY'
+import sys
+
+port = int(sys.argv[1])
+want = f":{port:04X}"
+for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        for line in open(name):
+            flds = line.split()
+            if flds and flds[0] != "sl" and flds[3] == "0A" and flds[1].endswith(want):
+                sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)
+PY
+}
+
+# ---------------- 轮次选择 ----------------
+selected=()
+if [[ -n "$ROUNDS" ]]; then
+  IFS=',' read -ra want <<< "$ROUNDS"
+  for w in "${want[@]}"; do
+    w="$(echo "$w" | tr -d ' ')"
+    matched=""
+    for idx in "${!TRACE_LIST[@]}"; do
+      short="${TRACE_LIST[$idx]%%|*}"
+      file="${TRACE_LIST[$idx]##*|}"
+      if [[ "$w" == "$short" || "$w" == "$file" || "$w" == "$((idx + 1))" ]]; then
+        selected+=("$idx"); matched=1; break
+      fi
+    done
+    [[ -n "$matched" ]] || fail "--rounds 项 '$w' 不匹配任何 trace（可用: 4k,8k,16k,32k,64k,t512,t1024,t2048,t4096 或 1-9）"
+  done
+else
+  selected=("${!TRACE_LIST[@]}")
+fi
+
+# ---------------- 预检 ----------------
+[[ -d "$TRACE_DIR" ]] || fail "trace 目录不存在: $TRACE_DIR"
+for idx in "${selected[@]}"; do
+  f="$TRACE_DIR/${TRACE_LIST[$idx]##*|}"
+  [[ -f "$f" ]] || fail "trace 不存在: $f"
+done
+if [[ "$DRY_RUN" != 1 ]]; then
+  command -v msprof >/dev/null 2>&1 || fail "msprof 不在 PATH（CANN toolkit）"
+  if port_in_use "$PORT"; then
+    fail "端口 $PORT 已被占用；请先停止旧 server 或换 PORT"
+  fi
+  # 换模型预检：路径与 config.json 提前验证（server 脚本第 4 步才检查，此时 6 轮
+  # 启动开销已白花；trace 长度上限由 client 按服务端 max_model_len 自校验）
+  [[ -f "$MODEL/config.json" ]] || fail "模型不存在或 NFS 未挂载: $MODEL（config.json 缺失）"
+  mkdir -p "$PROF_BASE" "$RESULTS_BASE"
+fi
+
+log "运行计划：${#selected[@]} 轮（model=$(basename "${MODEL%/}") | msprof delay=${MSPROF_DELAY}s duration=${MSPROF_DURATION}s）"
+for idx in "${selected[@]}"; do
+  short="${TRACE_LIST[$idx]%%|*}"
+  log "  轮 $((idx + 1)): $short  (${TRACE_LIST[$idx]##*|})"
+done
+[[ "$DRY_RUN" == 1 ]] && { log "dry-run 结束，不执行"; exit 0; }
+
+# ---------------- 每轮执行 ----------------
+wait_mstx_view() {  # $1: msprof 输出目录；超时仅告警不失败（视图可后补 --build）
+  local prof="$1" view="${1}_mstx_view" waited=0
+  if [[ -d "$view" ]] && compgen -G "$view/PROF_*/msprof_*.db" >/dev/null; then
+    log "    mstx 视图已就绪: $view"
+    return 0
+  fi
+  log "    等待 mstx 视图生成（最长 ${WAIT_VIEW_SECS}s）: $view"
+  while (( waited < WAIT_VIEW_SECS )); do
+    if [[ -d "$view" ]] && compgen -G "$view/PROF_*/msprof_*.db" >/dev/null; then
+      log "    mstx 视图已生成（等待 ${waited}s）: $view"
+      return 0
+    fi
+    sleep 10; waited=$((waited + 10))
+  done
+  log "    WARN: 视图 ${WAIT_VIEW_SECS}s 内未生成（监视日志 ${prof}.mstx_view.log；"
+  log "    可稍后手动: scripts/build_mstx_view.sh --build --msprof-dir $prof）"
+  return 1
+}
+
+declare -a ROUND_DIRS=()
+overall_rc=0
+
+for idx in "${selected[@]}"; do
+  short="${TRACE_LIST[$idx]%%|*}"
+  trace="${TRACE_LIST[$idx]##*|}"
+  round="round_$((idx + 1))_$short"
+  prof_dir="$PROF_BASE/$round"
+  res_dir="$RESULTS_BASE/$round"
+  mkdir -p "$res_dir"
+
+  log "=================================================================="
+  log "==> 轮 $((idx + 1))/${#selected[@]}: $short（$trace）"
+  log "    msprof: $prof_dir | 结果: $res_dir"
+
+  # 1) 启动 server（后台；参数每轮完全一致）
+  if port_in_use "$PORT"; then
+    fail "端口 $PORT 被占用，无法启动本轮 server"
+  fi
+  SERVER_OUT="$res_dir/server_start.log"
+  log "    启动 server（TP8 + UCM + msprof，日志 $SERVER_OUT）..."
+  (
+    cd "$REPO"
+    ./server_test_pod.sh --msprof \
+      --msprof-dir "$prof_dir" \
+      --msprof-delay "$MSPROF_DELAY" \
+      --msprof-duration "$MSPROF_DURATION"
+  ) > "$SERVER_OUT" 2>&1 &
+  SERVER_PID=$!
+
+  # 2) client 回放该 trace（内部含健康检查等待；结束自动停 server）
+  #    WAIT_NPU_FREE_SEC 放宽到 1800s：TP8 + msprof 冷启动实测就绪 ~882s，默认 900s 余量太小
+  REPLAY_OUT="$res_dir/replay.log"
+  log "    回放 trace（client_test_pod.sh --replay-only --stop-server，日志 $REPLAY_OUT）..."
+  REPLAY_RC=0
+  ( cd "$REPO" && TRACE_FILE="$TRACE_DIR/$trace" PORT="$PORT" \
+      WAIT_NPU_FREE_SEC="${WAIT_NPU_FREE_SEC:-1800}" \
+      ./client_test_pod.sh --replay-only --stop-server ) \
+      > "$REPLAY_OUT" 2>&1 || REPLAY_RC=$?
+
+  if (( REPLAY_RC != 0 )); then
+    log "    WARN: client 回放退出码 $REPLAY_RC（详见 $REPLAY_OUT）；继续本轮收尾"
+    overall_rc=1
+  fi
+  if ! grep -q "Serving Benchmark Result" "$REPLAY_OUT" 2>/dev/null; then
+    log "    WARN: 本轮未产出 Benchmark Result（server 启动失败或回放中断），该轮数据判废"
+    overall_rc=1
+  fi
+
+  # 3) 指标快照：metrics.xlsx 是单 sheet 覆盖写，必须每轮立刻拷走
+  if [[ -s "$REPO/benchmarks/metrics.xlsx" ]]; then
+    cp -f "$REPO/benchmarks/metrics.xlsx" "$res_dir/metrics.xlsx"
+    log "    指标快照: $res_dir/metrics.xlsx"
+  else
+    log "    WARN: benchmarks/metrics.xlsx 不存在，无指标快照"
+  fi
+  # server 完整运行日志（server_test_pod.sh 自己 tee 的那份，含 UCM hit 行）
+  SERVER_TEE_LOG="$(grep -o "$HOME/ucm-logs/$PORT/server_[0-9]*_[0-9]*\.log" "$SERVER_OUT" | tail -1 || true)"
+  [[ -n "$SERVER_TEE_LOG" && -f "$SERVER_TEE_LOG" ]] && cp -f "$SERVER_TEE_LOG" "$res_dir/" || true
+
+  # 4) 等 mstx 视图（采集窗口 delay+duration 结束后由监视进程自动生成）
+  wait_mstx_view "$prof_dir" || overall_rc=1
+
+  # 5) 记录轮目录供汇总
+  ROUND_DIRS+=("$res_dir")
+  log "==> 轮 $((idx + 1)) 完成（结果 $res_dir）"
+done
+
+# ---------------- 汇总 ----------------
+log "=================================================================="
+log "==> 汇总 -> $RESULTS_BASE/summary.{md,tsv}"
+SUMMARY_RC=0
+python3 - "$RESULTS_BASE" "${ROUND_DIRS[@]}" <<'PY' || SUMMARY_RC=$?
+import os
+import sys
+
+import openpyxl
+
+results_base = sys.argv[1]
+round_dirs = sys.argv[2:]
+cols = ["mean_ttft_ms", "p99_ttft_ms", "mean_tpot_ms", "p99_tpot_ms",
+        "mean_itl_ms", "p99_itl_ms", "mean_e2el_ms", "p99_e2el_ms",
+        "total_input_tokens", "total_output_tokens", "completed requests",
+        "request_throughput", "output_throughput", "total_token_throughput"]
+
+rows = []
+for rd in round_dirs:
+    xlsx = os.path.join(rd, "metrics.xlsx")
+    if not os.path.isfile(xlsx):
+        rows.append({"round": os.path.basename(rd), "ERROR": "no metrics.xlsx"})
+        continue
+    wb = openpyxl.load_workbook(xlsx)
+    ws = wb["Metrics"]
+    it = ws.iter_rows(values_only=True)
+    header = list(next(it))
+    last = None
+    for r in it:
+        if any(c is not None for c in r):
+            last = r
+    if last is None:
+        rows.append({"round": os.path.basename(rd), "ERROR": "empty Metrics sheet"})
+        continue
+    row = {"round": os.path.basename(rd)}
+    for c, v in zip(header, last):
+        if c in cols:
+            row[c] = v
+    row["time"] = last[header.index("time")] if "time" in header else None
+    rows.append(row)
+
+md = ["# 五组压测汇总（server 参数一致：msprof delay=2000s duration=200s）", ""]
+md.append("| 轮次 | TTFT mean (ms) | TTFT p99 (ms) | TPOT mean (ms) | TPOT p99 (ms) | "
+          "E2EL mean (s) | 请求吞吐 (req/s) | 输出吞吐 (tok/s) | 输入 tok |")
+md.append("|---|---|---|---|---|---|---|---|---|")
+tsv_cols = ["round", "mean_ttft_ms", "p99_ttft_ms", "mean_tpot_ms", "p99_tpot_ms",
+            "mean_e2el_ms", "request_throughput", "output_throughput",
+            "total_input_tokens", "total_output_tokens"]
+tsv = ["\t".join(tsv_cols)]
+for row in rows:
+    def g(k, fmt=None):
+        v = row.get(k)
+        if v is None:
+            return "n/a"
+        return fmt(v) if fmt else v
+    md.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+        g("round"), g("mean_ttft_ms", lambda v: f"{v:.1f}"),
+        g("p99_ttft_ms", lambda v: f"{v:.1f}"),
+        g("mean_tpot_ms", lambda v: f"{v:.1f}"), g("p99_tpot_ms", lambda v: f"{v:.1f}"),
+        g("mean_e2el_ms", lambda v: f"{v / 1000:.1f}"),
+        g("request_throughput", lambda v: f"{v:.4f}"),
+        g("output_throughput", lambda v: f"{v:.2f}"),
+        g("total_input_tokens"), g("total_output_tokens")))
+    tsv.append("\t".join(str(row.get(k, "n/a")) for k in tsv_cols))
+
+md.append("")
+md.append("明细列（ITL/吞吐/完成数等）见 summary.tsv；每轮完整指标在 round_*/metrics.xlsx。")
+with open(os.path.join(results_base, "summary.md"), "w") as f:
+    f.write("\n".join(md) + "\n")
+with open(os.path.join(results_base, "summary.tsv"), "w") as f:
+    f.write("\n".join(tsv) + "\n")
+print("\n".join(md[2:]))
+PY
+if (( SUMMARY_RC != 0 )); then
+  log "WARN: 汇总生成失败（openpyxl 缺失或 metrics 快照缺失）；逐轮快照仍在 $RESULTS_BASE"
+  overall_rc=1
+fi
+
+log "=================================================================="
+log "全部轮次执行完毕。结果根目录: $RESULTS_BASE"
+log "msprof 目录:  $PROF_BASE/<round>（各轮 *_mstx_view 可直接用 Insight 导入）"
+(( overall_rc == 0 )) || log "注意：部分轮次有 WARN/失败，见上方日志"
+exit $overall_rc

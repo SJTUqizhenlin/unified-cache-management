@@ -78,72 +78,76 @@ class TraceReplayDataset(BenchmarkDataset):
         self.prompts_file_name = (
             f"{trace_directory_name}/{trace_file_name}_dataset.jsonl"
         )
-        self.hash_to_tokens: dict[Union[int, str], list[int]] = {}
 
     def generate_prompt(
         self, hash_ids: list[Union[int, str]], target_length: int, tokenizer
     ) -> str:
+        """Build a prompt whose token blocks are uniquely determined by hash ids.
+
+        Each hash id is rendered as a letter-encoded marker word
+        (`` <hash-digits-as-letters>zz``) followed by single-letter filler
+        words padding the block to DEFAULT_BLOCK_SIZE tokens. Markers are
+        space-separated lowercase text, so the tokenizer decode->encode round
+        trip is the identity on the constructed text: the tokens the server
+        finally computes are exactly the blocks built here. Consequently:
+
+        * equal hash ids always reproduce identical token sequences (shared
+          prefix blocks stay shared across requests), and
+        * distinct hash ids produce distinct token sequences (per-request
+          unique blocks survive the text round trip and length handling).
+
+        The last hash absorbs the remainder when target_length is not a
+        multiple of DEFAULT_BLOCK_SIZE.
+        """
         DEFAULT_BLOCK_SIZE = 512
-        vocab_size = tokenizer.vocab_size
+        LETTERS = "abcdefghijklmnopqrstuvwxyz"
+        DIGIT_LETTERS = "abcdefghij"  # decimal digit -> letter
 
         def hash_str_to_num(s: str) -> int:
             return int(s, 16) if isinstance(s, str) else s
 
-        # Convert all hash_ids to numeric
+        def encode(text: str) -> list[int]:
+            return tokenizer.encode(text, add_special_tokens=False)
+
+        def build_block(h: int, n: int) -> str:
+            digits = str(h)
+            marker = " " + "".join(DIGIT_LETTERS[int(d)] for d in digits) + "zz"
+            marker_ids = encode(marker)
+            if len(marker_ids) > n:
+                # Marker longer than the block budget: truncate token-wise.
+                # Only reachable for blocks of a few tokens; the result stays
+                # hash-dependent, though tiny (1-2 token) blocks may collide.
+                return tokenizer.decode(marker_ids[:n])
+            # Cycle the filler letters through the hash's decimal digits so the
+            # *whole* block depends on h (not just the marker head): two
+            # different hashes then differ across the block, down to the
+            # 128-token sub-blocks the server caches by.
+            return marker + "".join(
+                " " + LETTERS[int(digits[k % len(digits)]) % len(LETTERS)]
+                for k in range(n - len(marker_ids))
+            )
+
         hash_ids_numeric = [hash_str_to_num(h) for h in hash_ids]
+        if not hash_ids_numeric or target_length <= 0:
+            return ""
 
-        # Use hash_ids to influence token generation
-        base_offset = hash_ids_numeric[0] if hash_ids_numeric else 0
-
-        token_ids = []
-
-        for i, value in enumerate(hash_ids_numeric):
-            if value in self.hash_to_tokens:
-                token_ids.extend(self.hash_to_tokens[value])
-            elif (i + 1) * DEFAULT_BLOCK_SIZE <= target_length:
-                for j in range(DEFAULT_BLOCK_SIZE):
-                    token_idx = i * DEFAULT_BLOCK_SIZE + j
-                    token_id = (
-                        base_offset
-                        + token_idx
-                        + sum(
-                            hash_ids_numeric[
-                                token_idx
-                                % len(hash_ids_numeric) : token_idx
-                                % len(hash_ids_numeric)
-                                + 3
-                            ]
-                        )
-                    ) % vocab_size
-
-                    self.hash_to_tokens.setdefault(value, []).append(token_id)
-                token_ids.extend(self.hash_to_tokens[value])
-            else:
-                needed = target_length - i * DEFAULT_BLOCK_SIZE
-                padding = [
-                    (base_offset + len(token_ids) + j) % vocab_size
-                    for j in range(needed)
-                ]
-                token_ids.extend(padding)
-
-        # Decode to text and re-encode to get actual length
-        text = tokenizer.decode(token_ids, skip_special_tokens=True)
-        final_tokens = tokenizer.encode(text, add_special_tokens=False)
-
-        # Truncate or pad to target length
-        if len(final_tokens) > target_length:
-            final_tokens = final_tokens[:target_length]
-        elif len(final_tokens) < target_length:
-            # Pad with more deterministic tokens
-            needed = target_length - len(final_tokens)
-            padding = [
-                (base_offset + len(final_tokens) + i) % vocab_size
-                for i in range(needed)
-            ]
-            final_tokens.extend(padding)
-
-        # Final decode
-        return tokenizer.decode(final_tokens, skip_special_tokens=True)
+        parts = []
+        emitted = 0
+        for value in hash_ids_numeric:
+            n = min(DEFAULT_BLOCK_SIZE, target_length - emitted)
+            if n <= 0:
+                break
+            parts.append(build_block(value, n))
+            emitted += n
+        if emitted < target_length:
+            # More token budget than hash ids: pad with deterministic fillers.
+            parts.append(
+                "".join(
+                    " " + LETTERS[k % len(LETTERS)]
+                    for k in range(target_length - emitted)
+                )
+            )
+        return "".join(parts)
 
     def sample(
         self,
