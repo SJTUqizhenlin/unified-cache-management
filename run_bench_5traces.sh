@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# run_bench_5traces.sh — 一键串行跑 5 组压测：同一套 server 参数（msprof 采集，
-# --msprof-delay 2000 --msprof-duration 200），client 依次回放 5 个 hot_prefix trace，
-# 每组产出：benchmark 指标快照 + server 日志 + msprof 目录 + mstx 视图目录。
+# run_bench_5traces.sh — 一键串行跑 TRACE_LIST 中的全部压测（默认 13 组）：
+# 同一套 server 参数（msprof 采集，--msprof-delay 2000 --msprof-duration 200），
+# client 逐个回放 hot_prefix trace，每组产出：benchmark 指标快照 + server 日志 +
+# msprof 目录 + mstx 视图目录。
 #
 # 轮次设计：
 #   server 每轮重启（参数完全一致；默认每轮清空 UCM 磁盘缓存 = 冷启动基线，
@@ -12,35 +13,44 @@
 #   client 收尾；msprof 的 mstx 视图由 server 脚本拉起的监视进程在采集窗口结束时
 #   自动拼装并杀掉设备解析——见 scripts/build_mstx_view.sh）。
 #
-# 五个 trace（TRACE_DIR 下须已存在）：
-#   hot_prefix_4k_64_s7            64 请求 x 4096 tok
-#   hot_prefix_8k_128_s15_burst0   128 请求 x 8192 tok（burst）
-#   hot_prefix_16k_128_s31_burst0  128 请求 x 16384 tok（burst）
-#   hot_prefix_32k_128_s63_burst0  128 请求 x 32768 tok（burst）
-#   hot_prefix_64k_128_s127_burst0 128 请求 x 65536 tok（burst）
+# TRACE_LIST（TRACE_DIR 下须已存在）：
+#   hot_prefix_4k_64_s7             64 请求 x 4096 tok
+#   hot_prefix_8k_128_s15_burst0    128 请求 x 8192 tok（burst）
+#   hot_prefix_16k_128_s31_burst0   128 请求 x 16384 tok（burst）
+#   hot_prefix_32k_128_s63_burst0   128 请求 x 32768 tok（burst）
+#   hot_prefix_64k_128_s127_burst0  128 请求 x 65536 tok（burst）
+#   hot_prefix_128k_128_s255_burst0 128 请求 x 131072 tok（burst）
+#   hot_prefix_256k_128_s511_burst0 128 请求 x 262144 tok（burst；需 max_model_len>=262400）
+#   hot_prefix_32k_128_t512_burst0  32k，共享 63 块 + 1 独有块（≡ s63）
+#   hot_prefix_32k_128_t1024_burst0 32k，共享 62 块 + 2 独有块
+#   hot_prefix_32k_128_t2048_burst0 32k，共享 60 块 + 4 独有块
+#   hot_prefix_32k_128_t4096_burst0 32k，共享 56 块 + 8 独有块
+#   hot_prefix_32k_128_t7680_burst0 32k，共享 49 块 + 15 独有块
+#   hot_prefix_32k_128_t15360_burst0 32k，共享 34 块 + 30 独有块
 #   （burst0 trace 时间戳全为 0，实际节奏由 MAX_CONCURRENCY 与服务端算力决定；
-#    参考：并发 1 时 8k/16k 轮回放约 50-60 分钟，5 轮全程约 6-8 小时）
+#    参考：并发 1 时 8k/16k 轮回放约 50-60 分钟，13 轮全程预计 12 小时以上）
 #
 # 用法：
-#   ./run_bench_5traces.sh                     # 全部 5 轮
-#   ./run_bench_5traces.sh --rounds 16k,4k     # 只跑指定轮（短名或序号 1-9）
+#   ./run_bench_5traces.sh                     # 全部 13 轮
+#   ./run_bench_5traces.sh --rounds 16k,4k     # 只跑指定轮（短名或序号 1-13）
 #   ./run_bench_5traces.sh --dry-run           # 只打印将执行的轮次
 #
 # 环境变量（透传给 server/client 脚本，全部可选）：
 #   PORT / MODEL / DEVICES / CACHE_DIR / KEEP_CACHE / MAX_CONCURRENCY /
-#   GPU_MEMORY_UTILIZATION / MSPROF_DELAY（默认 2000）/ MSPROF_DURATION（默认 200）
-#   WAIT_NPU_FREE_SEC（client 健康检查总预算，默认 1800s；TP8+msprof 冷启动实测 ~882s）
+#   GPU_MEMORY_UTILIZATION / MSPROF_DELAY（默认 600）/ MSPROF_DURATION（默认 200）
+#   WAIT_NPU_FREE_SEC（client 健康检查总预算，默认 3600s；TP8+msprof 冷启动较慢）
 #
 # 换模型：MODEL=/mnt/model/XXX ./run_bench_5traces.sh（server/client 同步切换；
-#   注意 server_test_pod.sh 的量化/chunked-prefill 参数只对 GLM-5.2-w4a8 自动启用，
-#   其它模型如需同等参数用 MAX_NUM_SEQS/MAX_NUM_BATCHED_TOKENS env 显式给）
+#   server_test_pod.sh 会为 GLM-5.2-w4a8 / DeepSeek-V4-Flash 自动加量化、EP、
+#   chunked-prefill、MTP 等参数；其它模型如需同等参数用 MAX_NUM_SEQS /
+#   MAX_NUM_BATCHED_TOKENS env 显式给）
 #
 # 结果（每轮结束打印，最后输出总表）：
 #   $RESULTS_BASE（默认 ~/ucm-bench/<时间戳>/）：
 #     round_<i>_<trace>/metrics.xlsx     该轮 benchmark 指标快照
 #     round_<i>_<trace>/server_*.log     该轮 server 完整 stdout/stderr
 #     round_<i>_<trace>/replay.log       该轮 client/回放完整输出
-#     summary.md / summary.tsv           五组数据总表
+#     summary.md / summary.tsv           全部轮次数据总表
 
 set -euo pipefail
 
@@ -49,11 +59,15 @@ PORT="${PORT:-7780}"
 TRACE_DIR="${TRACE_DIR:-/workspace-genet/Downloads}"
 PROF_BASE="${PROF_BASE:-$HOME/ucm-prof/$PORT/bench_$(date +%Y%m%d_%H%M%S)}"
 RESULTS_BASE="${RESULTS_BASE:-$HOME/ucm-bench/$(date +%Y%m%d_%H%M%S)}"
-MSPROF_DELAY="${MSPROF_DELAY:-2000}"
+# msprof 的 delay 从 msprof 启动算起（不是从 run_bench 开始），必须落在回放阶段内。
+# 本轮 12 个 trace 在 msprof 启动后约 11-27 分钟结束；600s delay + 200s duration
+# 能覆盖每一轮回放（旧默认 2000s 会晚于 4k~256k 轮的结束时间，导致采集不到数据）。
+MSPROF_DELAY="${MSPROF_DELAY:-800}"
 MSPROF_DURATION="${MSPROF_DURATION:-200}"
 WAIT_VIEW_SECS="${WAIT_VIEW_SECS:-900}"   # 每轮结束后等 mstx 视图生成的最长时间
-WAIT_NPU_FREE_SEC="${WAIT_NPU_FREE_SEC:-1800}"  # client 健康检查总预算（TP8+msprof 冷启动实测 ~882s）
-MODEL="${MODEL:-/mnt/model/GLM-5.2-w4a8}"  # 透传 server/client（换模型示例：MODEL=/mnt/model/XXX ./run_bench_5traces.sh）
+WAIT_NPU_FREE_SEC="${WAIT_NPU_FREE_SEC:-18000}"  # client 健康检查总预算（TP8+msprof 冷启动较慢）
+MODEL="${MODEL:-/mnt/model/DeepSeek-V4-Flash-w8a8-mtp}"  # 透传 server/client（换模型示例：MODEL=/mnt/model/XXX ./run_bench_5traces.sh）
+export MODEL
 
 # 轮次定义：短名|trace 文件名
 # 命中长度变体系列（均 32k/128 请求，input 32768 tok 不变，共享前缀块递减、
@@ -62,16 +76,25 @@ MODEL="${MODEL:-/mnt/model/GLM-5.2-w4a8}"  # 透传 server/client（换模型示
 #   t1024 = 62 共享 + 2 独有块
 #   t2048 = 60 共享 + 4 独有块
 #   t4096 = 56 共享 + 8 独有块
+#   t7680 = 49 共享 + 15 独有块
+#   t15360 = 34 共享 + 30 独有块
+# 大前缀系列（128 请求，1 个独有尾块）：
+#   128k/s255 = 255 共享 + 1 独有块
+#   256k/s511 = 511 共享 + 1 独有块
 TRACE_LIST=(
   "4k|hot_prefix_4k_64_s7.jsonl"
   "8k|hot_prefix_8k_128_s15_burst0.jsonl"
   "16k|hot_prefix_16k_128_s31_burst0.jsonl"
   "32k|hot_prefix_32k_128_s63_burst0.jsonl"
   "64k|hot_prefix_64k_128_s127_burst0.jsonl"
+  "128k|hot_prefix_128k_128_s255_burst0.jsonl"
+  "256k|hot_prefix_256k_128_s511_burst0.jsonl"
   "t512|hot_prefix_32k_128_t512_burst0.jsonl"
   "t1024|hot_prefix_32k_128_t1024_burst0.jsonl"
   "t2048|hot_prefix_32k_128_t2048_burst0.jsonl"
   "t4096|hot_prefix_32k_128_t4096_burst0.jsonl"
+  "t7680|hot_prefix_32k_128_t7680_burst0.jsonl"
+  "t15360|hot_prefix_32k_128_t15360_burst0.jsonl"
 )
 
 # ---------------- 参数解析 ----------------
@@ -121,7 +144,7 @@ if [[ -n "$ROUNDS" ]]; then
         selected+=("$idx"); matched=1; break
       fi
     done
-    [[ -n "$matched" ]] || fail "--rounds 项 '$w' 不匹配任何 trace（可用: 4k,8k,16k,32k,64k,t512,t1024,t2048,t4096 或 1-9）"
+    [[ -n "$matched" ]] || fail "--rounds 项 '$w' 不匹配任何 trace（可用: 4k,8k,16k,32k,64k,128k,256k,t512,t1024,t2048,t4096,t7680,t15360 或 1-13）"
   done
 else
   selected=("${!TRACE_LIST[@]}")
@@ -153,7 +176,7 @@ done
 
 # ---------------- 每轮执行 ----------------
 wait_mstx_view() {  # $1: msprof 输出目录；超时仅告警不失败（视图可后补 --build）
-  local prof="$1" view="${1}_mstx_view" waited=0
+  local prof="$1" view="${1}_mstx_view" watch_log="${1}.mstx_view.log" waited=0
   if [[ -d "$view" ]] && compgen -G "$view/PROF_*/msprof_*.db" >/dev/null; then
     log "    mstx 视图已就绪: $view"
     return 0
@@ -164,9 +187,21 @@ wait_mstx_view() {  # $1: msprof 输出目录；超时仅告警不失败（视�
       log "    mstx 视图已生成（等待 ${waited}s）: $view"
       return 0
     fi
+    # 监视进程已退出或明确报错时不要白等满 WAIT_VIEW_SECS。
+    if [[ -f "$watch_log" ]] && grep -q "ERROR:" "$watch_log"; then
+      log "    WARN: 监视进程报错，提前结束等待: $(tail -1 "$watch_log")"
+      log "    可稍后手动: scripts/build_mstx_view.sh --build --msprof-dir $prof"
+      return 1
+    fi
+    if [[ -f "$watch_log" ]] && \
+       ! pgrep -f "build_mstx_view.sh --watch --msprof-dir ${prof}" >/dev/null 2>&1; then
+      log "    WARN: 监视进程已退出且视图未生成（日志 $watch_log）"
+      log "    可稍后手动: scripts/build_mstx_view.sh --build --msprof-dir $prof"
+      return 1
+    fi
     sleep 10; waited=$((waited + 10))
   done
-  log "    WARN: 视图 ${WAIT_VIEW_SECS}s 内未生成（监视日志 ${prof}.mstx_view.log；"
+  log "    WARN: 视图 ${WAIT_VIEW_SECS}s 内未生成（监视日志 ${watch_log}；"
   log "    可稍后手动: scripts/build_mstx_view.sh --build --msprof-dir $prof）"
   return 1
 }
@@ -191,7 +226,7 @@ for idx in "${selected[@]}"; do
     fail "端口 $PORT 被占用，无法启动本轮 server"
   fi
   SERVER_OUT="$res_dir/server_start.log"
-  log "    启动 server（TP8 + UCM + msprof，日志 $SERVER_OUT）..."
+  log "    启动 server（UCM + msprof，日志 $SERVER_OUT）..."
   (
     cd "$REPO"
     ./server_test_pod.sh --msprof \
@@ -202,12 +237,12 @@ for idx in "${selected[@]}"; do
   SERVER_PID=$!
 
   # 2) client 回放该 trace（内部含健康检查等待；结束自动停 server）
-  #    WAIT_NPU_FREE_SEC 放宽到 1800s：TP8 + msprof 冷启动实测就绪 ~882s，默认 900s 余量太小
+  #    WAIT_NPU_FREE_SEC 放宽：TP8 + msprof 冷启动较慢，默认 900s 余量太小
   REPLAY_OUT="$res_dir/replay.log"
   log "    回放 trace（client_test_pod.sh --replay-only --stop-server，日志 $REPLAY_OUT）..."
   REPLAY_RC=0
   ( cd "$REPO" && TRACE_FILE="$TRACE_DIR/$trace" PORT="$PORT" \
-      WAIT_NPU_FREE_SEC="${WAIT_NPU_FREE_SEC:-1800}" \
+      WAIT_NPU_FREE_SEC="${WAIT_NPU_FREE_SEC:-3600}" \
       ./client_test_pod.sh --replay-only --stop-server ) \
       > "$REPLAY_OUT" 2>&1 || REPLAY_RC=$?
 
@@ -280,7 +315,7 @@ for rd in round_dirs:
     row["time"] = last[header.index("time")] if "time" in header else None
     rows.append(row)
 
-md = ["# 五组压测汇总（server 参数一致：msprof delay=2000s duration=200s）", ""]
+md = ["# 压测汇总（server 参数一致：msprof delay=2000s duration=200s）", ""]
 md.append("| 轮次 | TTFT mean (ms) | TTFT p99 (ms) | TPOT mean (ms) | TPOT p99 (ms) | "
           "E2EL mean (s) | 请求吞吐 (req/s) | 输出吞吐 (tok/s) | 输入 tok |")
 md.append("|---|---|---|---|---|---|---|---|---|")
@@ -315,6 +350,35 @@ PY
 if (( SUMMARY_RC != 0 )); then
   log "WARN: 汇总生成失败（openpyxl 缺失或 metrics 快照缺失）；逐轮快照仍在 $RESULTS_BASE"
   overall_rc=1
+fi
+
+# ---------------- mstx 视图兜底重建 ----------------
+# msprof 的 --watch 有时在 WAIT_VIEW_SECS 内没拼完视图（或 export 失败），
+# 这里在全部轮次结束后对缺失/不完整的轮次再跑一次 --build（脚本幂等；
+# 已完整的轮次直接跳过）。设 MSTX_RETRY=0 可跳过本步骤。
+if [[ "${MSTX_RETRY:-1}" == "1" ]]; then
+  log "=================================================================="
+  log "==> mstx 视图兜底重建（仅处理缺失/不完整的轮次）"
+  for idx in "${selected[@]}"; do
+    short="${TRACE_LIST[$idx]%%|*}"
+    prof_dir="$PROF_BASE/round_$((idx + 1))_$short"
+    view="${prof_dir}_mstx_view"
+    src_n=$(compgen -G "$prof_dir/PROF_*" | wc -l | tr -d ' ' || true)
+    db_n=$(compgen -G "$view/PROF_*/msprof_*.db" | wc -l | tr -d ' ' || true)
+    if (( src_n > 0 && db_n >= src_n )); then
+      log "    $short: 视图完整（$db_n/$src_n ranks），跳过"
+      continue
+    fi
+    log "    $short: 视图缺失/不完整（${db_n}/${src_n} ranks），重跑 build_mstx_view.sh --build"
+    if ( cd "$REPO" && ./scripts/build_mstx_view.sh --build --msprof-dir "$prof_dir" ); then
+      log "    $short: 视图重建完成 -> $view"
+    else
+      log "    WARN: $short 视图重建失败；可稍后手动: scripts/build_mstx_view.sh --build --msprof-dir $prof_dir"
+      overall_rc=1
+    fi
+  done
+else
+  log "MSTX_RETRY=0 → 跳过 mstx 视图兜底重建"
 fi
 
 log "=================================================================="

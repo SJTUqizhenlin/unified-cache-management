@@ -1,0 +1,38 @@
+# GLM-5.3-Flash (Glm5NextForConditionalGeneration, MLA + KDA + indexer hybrid),
+# TP8, BF16 KV, HLA direct whole-block offload (use_layerwise: false).
+# server_test_pod.sh substitutes storage_backends with CACHE_DIR on first launch.
+#
+# Per-block geometry on Ascend (TP8, no MTP), see server comments / summary:
+#   main slots: 12 pages × 640 KiB (640-token MLA/KDA page)   = 7,664,640 B
+#   small slots: 11 pages × 40 KiB (indexer compressed K)     =   450,560 B
+#   one block id (640 tokens) ≈ 7.93 MiB per rank.
+# data_dir_shard_bytes=2 → 256 shard dirs, Posix GC minimum capacity ≈ 31 GiB.
+#   (0 → 1 dir ≈ 0.12 GiB, 1 → 16 dirs ≈ 1.9 GiB if the disk is tiny.)
+#
+# Platform note (Atlas 950DT / A5): the legacy Cache allocator keeps its own
+# path. If memfd/shared-buffer fails to register on A5, fall back to
+# io_direct: false + share_buffer_enable: false (aclrtMallocHost); UCM will
+# log the registration error before that.
+ucm_connectors:
+  - ucm_connector_name: "UcmPipelineStore"
+    ucm_connector_config:
+      store_pipeline: "Cache|Posix"
+      storage_backends: "/root/ucm-cache/test"
+      # Disk GC budget, not preallocation; server also caps it to available space.
+      posix_capacity_gb: 128
+      data_dir_shard_bytes: 2
+      posix_io_engine: "aio"
+      cache_buffer_capacity_gb: 50
+      share_buffer_enable: true
+      cache_depth_evict_enable: true
+      shm_hugepage_advise: true
+      # This Pod has no /dev/hugepages mount. Use memfd with THP advice.
+      shm_use_hugepage_file: false
+      io_direct: true
+      shm_partition_enable: false
+
+# HLA direct mode: one whole-block task per request at start_load_kv, one
+# whole-batch dump in wait_for_save. Layerwise (v2) for Glm5Next requires
+# enforce-eager (mode=NONE); enable it only for dedicated runs:
+#   use_layerwise: true + server_test_pod.sh COMPILATION_CONFIG override.
+use_layerwise: false

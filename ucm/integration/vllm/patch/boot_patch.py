@@ -46,3 +46,21 @@ class VllmImportTrigger(MetaPathFinder):
 def install_hook():
     if not any(isinstance(x, VllmImportTrigger) for x in sys.meta_path):
         sys.meta_path.insert(0, VllmImportTrigger())
+    _install_svc_prof_bridge()
+
+
+def _install_svc_prof_bridge():
+    """把 vllm.ucm_prof_bridge 假名指向 svc_prof_bridge 模块（PEP 562 懒解析）。
+
+    CANN ms_service_profiler 的符号白名单只认 vllm./vllm_ascend. 前缀，
+    ucm.integration.vllm.ucm_connector 会被静默拒绝；符号表里写
+    vllm.ucm_prof_bridge:UCMConnector.<method> 即可绕过白名单并 hook 到真实类。
+    详见 ucm/integration/vllm/svc_prof_bridge.py。setdefault：不要覆盖已有条目。
+    """
+    try:
+        from ucm.integration.vllm import svc_prof_bridge as _bridge
+
+        sys.modules.setdefault("vllm.ucm_prof_bridge", _bridge)
+    except Exception:
+        # 服务化采集是可选路径，boot 失败不影响常规启动
+        pass

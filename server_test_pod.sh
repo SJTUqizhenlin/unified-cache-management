@@ -29,6 +29,23 @@
 #      泳道，host-only 秒级导出 + 设备号修正）；2) 杀掉 msprof 的后续设备解析
 #      （每 rank ~99 分钟，对 mstx 分析无用）。日志: <msprof输出>.mstx_view.log
 #
+#   --svc-prof            开启 CANN 服务化性能采集（ms_service_profiler，主机侧）。
+#                         与 msprof 互补：msprof mstx 只覆盖 8 个 TP worker 进程（设备侧
+#                         PROF 目录按 aclInit 创建，API server / EngineCore 无设备不建目
+#                         录，ucm.lookup 等 scheduler 侧打点全部丢失）；本开关通过
+#                         vllm.general_plugins 在 API server / EngineCore / worker 三个
+#                         进程 hook Python 函数（Scheduler.schedule、ucm.lookup、tokenize
+#                         等），落盘 ~/.ms_server_profiler/<MMDD-HHMM>/Trace_Service/
+#                         ms_service_<host>-<pid>.db（slice 表，epoch ns，与 mstx 同钟）。
+#                         前提：ucm 符号经假名 vllm.ucm_prof_bridge 过 CANN 白名单
+#                         （svc_prof_bridge.py + boot_patch 种子，随 UCM 安装自带）；
+#                         若 UCM 包未重装而 /usr/local/python3.12.13/lib/python3.12/
+#                         site-packages/ucm_patch.pth 丢失，先重装或手工补回。
+#   --svc-prof-dir DIR    指定数据根目录（默认 ~/.ms_server_profiler）。
+#                         符号表: scripts/ms_service_prof_symbols.yaml
+#                         （可被 SVC_PROF_SYMBOLS 覆盖）；开关 JSON:
+#                         scripts/ms_service_prof_config.json。
+#
 # 环境变量覆盖（例如同时起一个 "plus" 对比实例）：
 #   DEVICES=1,3,5,7 PORT=7880 CACHE_DIR=~/ucm-cache/test-plus ./server_test_pod.sh
 #   NPU_BUSY_RETRY_SECONDS=1800 NPU_BUSY_MAX_RETRIES=0 KILL_ORPHANS=0 ./server_test_pod.sh
@@ -36,12 +53,18 @@
 #   MSPROF_EXTRA_ARGS="--aic-metrics=MemoryAccess" MSPROF=1 ./server_test_pod.sh
 #   MSPROF=1 --msprof --msprof-mstx-only            # 等价 MSPROF_MSTX_ONLY=1，只留 ucm.* 打点
 #   MAX_MODEL_LEN=32768 MAX_NUM_SEQS=4 ./server_test_pod.sh
-#   默认 GLM-5.2-W4A8：TP8 + EP，8K 上下文，单序列，eager，无 MTP/C8。
+#   默认 DeepSeek-V4-Flash-w8a8-mtp：TP8 + EP，256K 上下文（gpu_mem_util=0.96），
+#   MTP 默认关闭（ENABLE_MTP=1 开启），DSA CP。
+#   设 MODEL=/mnt/model/GLM-5.2-w4a8 可切回 GLM-5.2（自动启用 W4A8/chunked-prefill）。
+#   设 MODEL=/mnt/model/GLM-5.3-Flash-w8a8 切到 GLM-5.3-Flash（MLA+KDA+indexer 混合架构，
+#   需 vLLM-Ascend 0.30.0 + mamba-cache-mode align；HLA 直连 whole-block 路径，A5/950DT）。
+#   设 MODEL=/mnt/model/GLM-5.3-w8a8 切到 GLM-5.3（GlmMoeDsa，DSA 全注意力，走 GLM-5.2 同款直连分支）。
 
 # ---------------- 可调参数 ----------------
 UCM_ENABLED=1
 CACHE_DIR="${CACHE_DIR:-$HOME/ucm-cache/test}"
-MODEL="${MODEL:-/mnt/model/GLM-5.2-w4a8}"
+MODEL="${MODEL:-/mnt/model/DeepSeek-V4-Flash-w8a8-mtp}"
+MODEL_NAME="$(basename "${MODEL%/}")"
 DEVICES="${DEVICES:-0,1,2,3,4,5,6,7}"
 PORT="${PORT:-7780}"
 REPO="${REPO:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"
@@ -56,6 +79,8 @@ NPU_BUSY_RETRY_SECONDS="${NPU_BUSY_RETRY_SECONDS:-1800}"
 NPU_BUSY_MAX_RETRIES="${NPU_BUSY_MAX_RETRIES:-0}"
 # Hybrid multi-group KV 模型（如 DeepSeek-V4-Flash）不支持 recompute；默认 fail。
 KV_LOAD_FAILURE_POLICY="${KV_LOAD_FAILURE_POLICY:-fail}"
+# DeepSeek-V4 的 MTP 默认关闭（实测关掉后 KV 余量更适合 256K 长上下文）。
+ENABLE_MTP="${ENABLE_MTP:-0}"
 # Posix store 的 GC 预算（GiB）；留空时沿用配置里的值，但若超过缓存目录可用空间会自动收敛。
 POSIX_CAPACITY_GB="${POSIX_CAPACITY_GB:-}"
 # GLM-5.2 的 store block 很大（约 14MB），data_dir_shard_bytes=3 会生成 16^3=4096 个
@@ -80,10 +105,15 @@ MSPROF_EXTRA_ARGS="${MSPROF_EXTRA_ARGS:-}"
 # MSPROF_MSTX_ONLY=1：只保留 mstx 打点（ucm.* 区间），关掉默认开启的设备/算子数据源
 # （--ai-core/--task-time/--ascendcl），并把 mstx 域锁定为 default（UCM 全部走 default domain）。
 # db 体积从 GB 级降几个量级；代价：无算子/task 时序/ACL 数据，仅主机侧 mstx 时间线。
-MSPROF_MSTX_ONLY="${MSPROF_MSTX_ONLY:-1}"
+MSPROF_MSTX_ONLY="${MSPROF_MSTX_ONLY:-0}"
+# CANN 服务化性能采集（主机侧，覆盖 API server / EngineCore 进程）。
+# 数据根目录在 C++ 库内固定为 ~/.ms_server_profiler；SVC_PROF_DIR 仅用于展示/预建。
+SVC_PROF="${SVC_PROF:-0}"
+SVC_PROF_DIR="${SVC_PROF_DIR:-$HOME/.ms_server_profiler}"
+SVC_PROF_SYMBOLS="${SVC_PROF_SYMBOLS:-$REPO/scripts/ms_service_prof_symbols.yaml}"
 
 usage() {
-  echo "Usage: $0 [--ucm on|off] [--msprof [--msprof-dir DIR] [--msprof-duration SEC] [--msprof-delay SEC] [--msprof-type text|db] [--msprof-mstx-only]]"
+  echo "Usage: $0 [--ucm on|off] [--msprof [--msprof-dir DIR] [--msprof-duration SEC] [--msprof-delay SEC] [--msprof-type text|db] [--msprof-mstx-only] [--svc-prof [--svc-prof-dir DIR]]"
 }
 
 # Port check that works with or without iproute2/net-tools (pods often ship neither `ss` nor `netstat`).
@@ -176,6 +206,19 @@ while [[ $# -gt 0 ]]; do
       MSPROF_MSTX_ONLY=1
       shift
       ;;
+    --svc-prof)
+      SVC_PROF=1
+      shift
+      ;;
+    --svc-prof-dir)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --svc-prof-dir requires a directory." >&2
+        usage >&2
+        exit 2
+      fi
+      SVC_PROF_DIR="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -219,6 +262,34 @@ fi
 if ! [[ "$NPU_BUSY_MAX_RETRIES" =~ ^[0-9]+$ ]]; then
   echo "ERROR: NPU_BUSY_MAX_RETRIES 必须是非负整数，当前: $NPU_BUSY_MAX_RETRIES" >&2
   exit 2
+fi
+
+# ---------------- CANN 服务化性能采集（--svc-prof） ----------------
+# msprof mstx 的盲区：PROF 目录按 aclInit（设备初始化）创建，API server 与 EngineCore
+# 全程无设备 → 不建 PROF 目录 → ucm.lookup（scheduler 侧 point mark）、tokenize（API
+# server）等 host 打点无处落盘。服务化采集走另一条路：vllm.general_plugins 入口点在
+# 三个进程都加载 ms_service_profiler，用 Python 函数 hook 产出独立 db（含 EngineCore）。
+# 未开启时不设 SERVICE_PROF_CONFIG_PATH → 插件初始化直接跳过，零开销。
+if [[ "$SVC_PROF" == "1" ]]; then
+  SVC_PROF_CONFIG_JSON="$REPO/scripts/ms_service_prof_config.json"
+  if [[ ! -f "$SVC_PROF_CONFIG_JSON" ]]; then
+    echo "ERROR: --svc-prof 缺少配置文件: $SVC_PROF_CONFIG_JSON" >&2
+    exit 1
+  fi
+  if [[ ! -f "$SVC_PROF_SYMBOLS" ]]; then
+    echo "ERROR: --svc-prof 缺少符号表: $SVC_PROF_SYMBOLS（可用 SVC_PROF_SYMBOLS 覆盖）" >&2
+    exit 1
+  fi
+  mkdir -p "$SVC_PROF_DIR"
+  # JSON：C++ 层 enable 开关（键必须是整数，"true"/"1"字符串会被判为 false）。
+  # 符号表：YAML hook 列表（EngineCore 的 ucm.lookup / API server 的 tokenize 等）。
+  # 注意：数据根目录在 C++ 库里固定为 ~/.ms_server_profiler（不可用 env 改），
+  # SVC_PROF_DIR 仅作为文档化路径记录/预建目录。
+  export SERVICE_PROF_CONFIG_PATH="$SVC_PROF_CONFIG_JSON"
+  export PROFILING_SYMBOLS_PATH="$SVC_PROF_SYMBOLS"
+  echo "==> svc-prof 已开启（主机侧 hook，覆盖 API server/EngineCore）"
+  echo "    开关: $SERVICE_PROF_CONFIG_PATH | 符号表: $PROFILING_SYMBOLS_PATH"
+  echo "    数据: $SVC_PROF_DIR/<MMDD-HHMM>/Trace_Service/ms_service_<host>-<pid>.db"
 fi
 
 TP=$(awk -F',' '{print NF}' <<< "$DEVICES")
@@ -430,8 +501,10 @@ if [[ "$UCM_ENABLED" == "1" ]]; then
   # b) UCM 配置：首次从 example 生成；已有配置允许复用，但会自动修正失效的 storage_backends。
   if [[ ! -f "$UCM_CONFIG" ]]; then
     CONFIG_TEMPLATE="$REPO/examples/ucm_config_example.yaml"
-    if [[ "$(basename "${MODEL%/}")" == GLM-5.2-w4a8 ]]; then
+    if [[ "$MODEL_NAME" == GLM-5.2-w4a8 ]]; then
       CONFIG_TEMPLATE="$REPO/examples/ucm_config_glm52_pod.yaml"
+    elif [[ "$MODEL_NAME" == GLM-5.3-Flash* ]]; then
+      CONFIG_TEMPLATE="$REPO/examples/ucm_config_glm53_pod.yaml"
     fi
     sed -E "s|^([[:space:]]*storage_backends:[[:space:]]*).*|\1\"$CACHE_DIR\"|" \
       "$CONFIG_TEMPLATE" > "$UCM_CONFIG"
@@ -453,9 +526,10 @@ if [[ "$UCM_ENABLED" == "1" ]]; then
   fi
   mkdir -p "$CACHE_DIR"
 
-  # GLM-5.2：降低 Posix 分片目录数量，避免 GC 因 block 太大而要求超大容量。
+  # GLM-5.2/5.3：降低 Posix 分片目录数量，避免 GC 因 block 太大而要求超大容量。
   # data_dir_shard_bytes=N 对应 16^N 个目录；旧配置没有该字段时自动补上。
-  if [[ "$(basename "${MODEL%/}")" == GLM-5.2-w4a8 ]]; then
+  # （GLM-5.2 block ≈ 11.5 MiB、GLM-5.3-Flash ≈ 7.9 MiB、GLM-5.3 ≈ 11 MiB/rank）
+  if [[ "$MODEL_NAME" == GLM-5.2-w4a8 || "$MODEL_NAME" == GLM-5.3* ]]; then
     CONFIG_SHARD_BYTES=$(sed -nE \
       's|^[[:space:]]*data_dir_shard_bytes:[[:space:]]*([0-9]+).*|\1|p' \
       "$UCM_CONFIG" | head -1)
@@ -463,12 +537,12 @@ if [[ "$UCM_ENABLED" == "1" ]]; then
       sed -i -E \
         "s|^([[:space:]]*)(posix_capacity_gb:.*)$|\1\2\n\1data_dir_shard_bytes: $DATA_DIR_SHARD_BYTES|" \
         "$UCM_CONFIG"
-      echo "    UCM data_dir_shard_bytes: unset -> $DATA_DIR_SHARD_BYTES（降低 GLM-5.2 GC 容量门槛）"
+      echo "    UCM data_dir_shard_bytes: unset -> $DATA_DIR_SHARD_BYTES（降低 GLM GC 容量门槛）"
     elif [[ "$CONFIG_SHARD_BYTES" != "$DATA_DIR_SHARD_BYTES" ]]; then
       sed -i -E \
         "s|^([[:space:]]*data_dir_shard_bytes:[[:space:]]*)[0-9]+.*|\1$DATA_DIR_SHARD_BYTES|" \
         "$UCM_CONFIG"
-      echo "    UCM data_dir_shard_bytes: $CONFIG_SHARD_BYTES -> $DATA_DIR_SHARD_BYTES（降低 GLM-5.2 GC 容量门槛）"
+      echo "    UCM data_dir_shard_bytes: $CONFIG_SHARD_BYTES -> $DATA_DIR_SHARD_BYTES（降低 GLM GC 容量门槛）"
     fi
   fi
 
@@ -599,23 +673,133 @@ echo "==================================================================="
 
 MODEL_ARGS=()
 DEFAULT_MAX_MODEL_LEN=65536
+DEFAULT_GPU_MEMORY_UTILIZATION=0.96
+COMPILATION_CONFIG='{"cudagraph_mode":"PIECEWISE"}'
 # CPU/IRQ 绑核保留；启动补丁单独禁用 migratepages。
 if [[ "$ENABLE_CPU_BINDING" == "1" ]]; then
-  MODEL_ARGS+=(--additional-config '{"enable_cpu_binding": true}')
+  CPU_BINDING_JSON=true
 else
-  MODEL_ARGS+=(--additional-config '{"enable_cpu_binding": false}')
+  CPU_BINDING_JSON=false
 fi
-if [[ "$(basename "${MODEL%/}")" == GLM-5.2-w4a8 ]]; then
+ADDITIONAL_CONFIG="{\"enable_cpu_binding\": $CPU_BINDING_JSON}"
+
+if [[ "$MODEL_NAME" == GLM-5.3-Flash* ]]; then
+  # GLM-5.3-Flash（Glm5NextForConditionalGeneration）：MLA + KDA(线性注意力) + DSA indexer
+  # 混合 KV 架构，UCM 走 UCMHybridLinearAttentionConnector（HLA 直连 whole-block）。
+  # 依赖 vLLM/vLLM-Ascend 0.30.0（glm5next 模型实现 + UCM v0300 补丁路由），
+  # KDA 组需要 --mamba-cache-mode align（与 Qwen3.8 recipe 一致）。
+  # 每块几何（TP8、无 MTP、BF16 KV）：640 token/块，主槽 12×640KiB + 小槽 11×40KiB
+  # ≈ 7.93 MiB/块/rank；256K 上下文约 410 块 → 3.4 GiB/rank。
+  # 首轮：MTP 关闭（Glm5Next layerwise 仅在 enforce-eager 下可用，MTP 需另测）。
+  DEFAULT_MAX_MODEL_LEN=65536
+  export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
+  export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-256}"
+  export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-1}"
+  export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-AIV}"
+  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+  ADDITIONAL_CONFIG="{\"enable_cpu_binding\": $CPU_BINDING_JSON,\"multistream_overlap_shared_expert\": true}"
+  MODEL_ARGS+=(--quantization ascend --enable-expert-parallel
+    --mamba-cache-mode align
+    --max-num-seqs "${MAX_NUM_SEQS:-8}"
+    --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-8192}"
+    --enable-chunked-prefill --kv-cache-dtype auto
+    --enable-prefix-caching
+  )
+elif [[ "$MODEL_NAME" == GLM-5.3* ]]; then
+  # GLM-5.3（GlmMoeDsaForCausalLM）：DSA 全注意力 + shared indexer，结构同 GLM-5.2
+  # （78 层 MLA，kv_lora 512 + rope 64），vLLM 0.23+ 原生支持，走 GLM-5.2 同款直连分支。
+  # block 128 token ≈ 11 MiB/rank（78 × (512+64)×2B×128）。
+  DEFAULT_MAX_MODEL_LEN=65536
+  # 只使用 checkpoint 自带的 shared-indexer 配置；不覆盖 index_topk_freq/offset。
+  # W8A8 权重量化与 KV 量化独立；首轮使用 auto KV dtype，不启用 MTP。
+  export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
+  export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-256}"
+  export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-1}"
+  export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-AIV}"
+  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+  ADDITIONAL_CONFIG="{\"enable_cpu_binding\": $CPU_BINDING_JSON,\"multistream_overlap_shared_expert\": true}"
+  MODEL_ARGS+=(--quantization ascend --enable-expert-parallel
+    --max-num-seqs "${MAX_NUM_SEQS:-8}"
+    --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-8192}"
+    --enable-chunked-prefill --kv-cache-dtype auto
+    --enable-prefix-caching
+  )
+elif [[ "$MODEL_NAME" == GLM-5.2-w4a8 ]]; then
   DEFAULT_MAX_MODEL_LEN=65536
   # 只使用 checkpoint 自带的 shared-indexer 配置；不覆盖 index_topk_freq/offset。
   # W4A8 权重量化与 C8 KV 量化独立；首轮使用 auto KV dtype，不启用 MTP。
   export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
-  export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-200}"
+  export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-256}"
+  export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-1}"
+  export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-AIV}"
   export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+  ADDITIONAL_CONFIG="{\"enable_cpu_binding\": $CPU_BINDING_JSON,\"multistream_overlap_shared_expert\": true}"
   MODEL_ARGS+=(--quantization ascend --enable-expert-parallel
     --max-num-seqs "${MAX_NUM_SEQS:-8}"
     --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-8192}"
-    --enable-chunked-prefill --kv-cache-dtype auto)
+    --enable-chunked-prefill --kv-cache-dtype auto
+    --enable-prefix-caching
+  )
+elif [[ "$MODEL_NAME" == DeepSeek-V4.1-Flash* ]]; then
+  # DeepSeek-V4.1-Flash（DeepseekV41ForCausalLM）：40 层 CED + CSA2 + FP4 KV + Engram + DSpark。
+  # 950DT 单机用 DP8/TP1/EP8 + 原始 MXFP 权重（--quantization deepseek_v4_fp8）。
+  # A5 上 V4.1 强制 Model Runner V2（platform.py 校验），cache 走 DSV41_PACKED_CACHE
+  # （a5_mxfp8_bf16_scale，uint8），与 V4-Flash 的 608B/token SFA cache 完全不同 ——
+  # 不传 --kv-cache-dtype。
+  # 注意：--tensor-parallel-size 1 必须排在 VLLM_CMD 里硬编码的 --tensor-parallel-size "$TP"
+  # 之后（argparse 后者生效），把 DP8/TP1 覆盖到按卡数推导出的 TP 上。
+  export VLLM_USE_V2_MODEL_RUNNER="${VLLM_USE_V2_MODEL_RUNNER:-1}"
+  export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-CCU_SCHED}"
+  export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-1600}"
+  export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-1200}"
+  export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-2040}"
+  export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="${VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS:-3000}"
+  export OMP_PROC_BIND="${OMP_PROC_BIND:-false}"
+  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-10}"
+  DEFAULT_MAX_MODEL_LEN=1048576
+  DEFAULT_GPU_MEMORY_UTILIZATION=0.90
+  COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+  ADDITIONAL_CONFIG="{\"enable_cpu_binding\": $CPU_BINDING_JSON,\"multistream_engram_overlap\": true,\"multistream_overlap_shared_expert\": true,\"multistream_dsv4_dsa_overlap\": true,\"combine_quant_mode\": 4}"
+  MODEL_ARGS+=(--quantization deepseek_v4_fp8 --enable-expert-parallel
+    --data-parallel-size "${DATA_PARALLEL_SIZE:-8}"
+    --tensor-parallel-size 1
+    --tokenizer-mode deepseek_v41 --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41
+    --enable-auto-tool-choice
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
+    --max-num-seqs "${MAX_NUM_SEQS:-64}"
+    --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-4096}")
+  if [[ "${ENABLE_DSPARK:-1}" == "1" ]]; then
+    MODEL_ARGS+=(--speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":false}')
+  fi
+elif [[ "$MODEL_NAME" == DeepSeek-V4-Flash* ]]; then
+  # 对齐 vLLM-Ascend DeepSeek-V4-Flash 部署 recipe：W8A8 + EP + DSA CP。
+  # 实测（MTP off, util=0.92）KV=16.54 GiB/rank、243,140 tokens；
+  # 256K 输入 + 256 输出约需 17.85 GiB KV/rank，util=0.96 可留约 0.5 GiB 余量。
+  DEFAULT_MAX_MODEL_LEN=131200
+  DEFAULT_GPU_MEMORY_UTILIZATION=0.97
+  export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
+  export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-1024}"
+  export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-1}"
+  export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-AIV}"
+  export OMP_PROC_BIND="${OMP_PROC_BIND:-false}"
+  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-10}"
+  COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+  ADDITIONAL_CONFIG="{\"ascend_compilation_config\":{\"enable_npugraph_ex\":true,\"enable_static_kernel\":false},\"enable_cpu_binding\": $CPU_BINDING_JSON,\"enable_dsa_cp\":true,\"enable_flashcomm1\":true,\"multistream_overlap_shared_expert\":true}"
+  MODEL_ARGS+=(--quantization ascend --enable-expert-parallel
+    --tokenizer-mode deepseek_v4
+    --max-num-seqs "${MAX_NUM_SEQS:-32}"
+    --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-16384}"
+    --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}')
+  # *-0731 的 DeepSeek-V4 权重是 fp8：A5/950DT 下必须显式 --kv-cache-dtype fp8，
+  # 否则默认 auto 会把 SWA cache 落成 bf16(512)，与 fp8 融合算子要求的 608B/token
+  # 布局不一致（aclnnMixedQuantSparseFlashMla: ori_kv 512 should be 608）。
+  if [[ "$MODEL_NAME" == *-0731 ]]; then
+    MODEL_ARGS+=(--kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8)
+  fi
+  if [[ "$ENABLE_MTP" == "1" ]]; then
+    MODEL_ARGS+=(--speculative-config '{"num_speculative_tokens":1,"method":"mtp","enforce_eager":true}')
+  fi
+  MODEL_ARGS+=(--enable-prefix-caching)
 else
   if [[ -n "${MAX_NUM_SEQS:-}" ]]; then
     MODEL_ARGS+=(--max-num-seqs "$MAX_NUM_SEQS")
@@ -623,19 +807,20 @@ else
   if [[ -n "${MAX_NUM_BATCHED_TOKENS:-}" ]]; then
     MODEL_ARGS+=(--max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS")
   fi
+  # UCM on/off 使用相同的 HBM prefix cache 策略，便于对比外部缓存收益。
+  MODEL_ARGS+=(--enable-prefix-caching)
 fi
-# UCM on/off 使用相同的 HBM prefix cache 策略，便于对比外部缓存收益。
-MODEL_ARGS+=(--enable-prefix-caching)
+MODEL_ARGS+=(--additional-config "$ADDITIONAL_CONFIG")
 
-echo " limits: max_model_len=${MAX_MODEL_LEN:-$DEFAULT_MAX_MODEL_LEN} gpu_memory_utilization=${GPU_MEMORY_UTILIZATION:-0.9} model_args=${MODEL_ARGS[*]}"
+echo " limits: max_model_len=${MAX_MODEL_LEN:-$DEFAULT_MAX_MODEL_LEN} gpu_memory_utilization=${GPU_MEMORY_UTILIZATION:-$DEFAULT_GPU_MEMORY_UTILIZATION} model_args=${MODEL_ARGS[*]}"
 
 VLLM_CMD=(
   vllm serve "$MODEL"
   --served-model-name "$MODEL"
   --max-model-len "${MAX_MODEL_LEN:-$DEFAULT_MAX_MODEL_LEN}"
-  --tensor-parallel-size "$TP" --gpu_memory_utilization "${GPU_MEMORY_UTILIZATION:-0.92}"
+  --tensor-parallel-size "$TP" --gpu_memory_utilization "${GPU_MEMORY_UTILIZATION:-$DEFAULT_GPU_MEMORY_UTILIZATION}"
   --block_size 128 --trust-remote-code --port "$PORT"
-  --compilation-config '{"cudagraph_mode":"PIECEWISE"}'
+  --compilation-config "$COMPILATION_CONFIG"
   "${MODEL_ARGS[@]}"
   "${UCM_ARGS[@]}"
 )

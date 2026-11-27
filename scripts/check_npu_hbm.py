@@ -5,14 +5,14 @@ import re
 import sys
 
 
-def parse_hbm(text):
+def _parse_strict(text):
+    """原逻辑：依赖 Bus-Id 为 PCIe BDF 的表格格式。"""
     usage = {}
     npu = None
     for line in text.splitlines():
         fields = [field.strip() for field in line.split("|")[1:-1]]
         if len(fields) < 3:
             continue
-        # Stop before the separate process table; its rows are not device headers.
         if "Process id" in line:
             break
         if re.fullmatch(r"\d+\s+\S+", fields[0]):
@@ -27,6 +27,57 @@ def parse_hbm(text):
                 raise ValueError(f"invalid HBM usage for NPU {npu}: {used}/{total}")
             usage[npu] = max(usage.get(npu, 0), used)
     return usage
+
+
+def _parse_relaxed(text):
+    """宽松逻辑：不依赖 Bus-Id（UB/URMA 互联时 Bus-Id 为 NA）；
+    设备首行取 NPU 编号，本设备块内所有 'x / y' 数对里取 total 最大的当 HBM。"""
+    usage = {}
+    npu = None
+    pairs = []
+
+    def flush():
+        nonlocal npu, pairs
+        if npu is not None and pairs:
+            used, total = max(pairs, key=lambda p: p[1])
+            if total > 0 and used <= total:
+                usage[npu] = max(usage.get(npu, 0), used)
+        pairs = []
+
+    for line in text.splitlines():
+        if "Process id" in line:
+            break
+        if "|" not in line:
+            continue
+        fields = [field.strip() for field in line.split("|")[1:-1]]
+        if len(fields) < 2:
+            continue
+        match = re.match(r"^(\d+)(?:\s|$)", fields[0])
+        if match:
+            flush()
+            npu = int(match.group(1))
+        elif npu is None:
+            continue
+        pairs.extend((int(a), int(b)) for a, b in re.findall(r"(\d+)\s*/\s*(\d+)", line))
+    flush()
+    return usage
+
+
+def parse_hbm(text):
+    # 先走原严格规则，保证老环境 / BDF 表格行为不变
+    try:
+        usage = _parse_strict(text)
+    except ValueError:
+        usage = {}
+    if usage:
+        return usage
+    # 严格规则一张卡都没解析到 → 兼容 NA 表格的宽松规则
+    usage = _parse_relaxed(text)
+    if usage:
+        print(f"WARN: 严格解析失败，已用宽松规则解析到 NPU {sorted(usage)}",
+              file=sys.stderr)
+    return usage
+
 
 
 def main():

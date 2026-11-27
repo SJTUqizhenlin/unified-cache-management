@@ -10,7 +10,8 @@ ucm_connectors:
       # FA/WA use fawa_fa/ and fawa_wa/ below this directory.
       storage_backends: "/home/qizhenlin/ucm-cache/test"
       # Total budgets: 500 GiB disk per FA/WA store.
-      posix_capacity_gb: 1000
+      posix_capacity_gb: 400
+      data_dir_shard_bytes: 2
       posix_io_engine: "aio"
       # Local IPC target: the target owns the raw PCIe NVMe; workers submit
       # through the shared-memory socket.
@@ -19,7 +20,7 @@ ucm_connectors:
       spdk_capacity_gb: 1000
       spdk_offset_gib: 0
       spdk_format: 1
-      cache_buffer_capacity_gb: 40
+      cache_buffer_capacity_gb: 50
       share_buffer_enable: true
       cache_depth_evict_enable: true
       shm_hugepage_advise: true

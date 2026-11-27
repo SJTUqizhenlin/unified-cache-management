@@ -1,0 +1,8 @@
+{
+  "enable": 1,
+  "profiler_level": "INFO",
+  "metric_enable": 0,
+  "torch_prof_step_num": 0,
+  "torch_prof_stack": 0,
+  "torch_prof_modules": 0
+}

@@ -147,7 +147,19 @@ class TraceReplayDataset(BenchmarkDataset):
                     for k in range(target_length - emitted)
                 )
             )
-        return "".join(parts)
+        prompt = "".join(parts)
+        # The construction assumes every space-prefixed single letter is one
+        # token. Fail loudly instead of silently replaying a wrong length if a
+        # tokenizer splits filler words differently.
+        actual_length = len(encode(prompt))
+        if actual_length != target_length:
+            raise ValueError(
+                f"Generated prompt has {actual_length} tokens, expected "
+                f"{target_length} (hash ids: {len(hash_ids_numeric)}); the "
+                "tokenizer does not encode single-letter filler words as one "
+                "token."
+            )
+        return prompt
 
     def sample(
         self,

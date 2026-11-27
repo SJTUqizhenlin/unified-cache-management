@@ -74,7 +74,9 @@ done
 if [[ -z "$MSPROF_DIR" ]]; then
   echo "ERROR: --msprof-dir is required." >&2; usage; exit 2
 fi
-if [[ ! -d "$MSPROF_DIR" ]]; then
+# watch 模式下 msprof 输出目录要等 server 启动后才会创建，不能在这里提前退出；
+# 由 wait_dir_appear() 负责等待。build 模式则要求目录已存在。
+if [[ "$MODE" == "build" && ! -d "$MSPROF_DIR" ]]; then
   echo "ERROR: msprof dir not found: $MSPROF_DIR" >&2
   exit 1
 fi

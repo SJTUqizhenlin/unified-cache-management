@@ -3,8 +3,8 @@
 #
 # 与 client_test_host.sh 的差异（仅环境适配套路不同）：
 #   1. 环境加载：Pod 镜像已预置 CANN/vLLM；没有 ~/ucm-serve-env-023.sh 时直接复用当前环境
-#   2. 默认 GLM-5.2-W4A8 使用 hot_prefix_4k_64_s7.jsonl（最大总长 4224），
-#      匹配服务端首轮 8K 上下文；不存在时生成独立的 4K 合成 trace。
+#   2. 默认 DeepSeek-V4-Flash-w8a8-mtp；GLM-5.2-W4A8 使用 hot_prefix_4k_64_s7.jsonl
+#      （最大总长 4224），匹配服务端首轮 8K 上下文；不存在时生成独立的 4K 合成 trace。
 #      其他模型优先 small/large 64k trace，再退回 synthetic_trace.jsonl；
 #      synthetic_trace 含 >64k 请求时默认切前 REPLAY_WINDOW_SEC=30 秒（108 请求）；
 #      切片与回放缓存隔离在 $TRACE_DIR/work/，不动源 trace；超长请求校验失败时退出，不自动过滤
@@ -56,8 +56,15 @@ PY
 # ---------------- 可调参数 ----------------
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-7780}"
-MODEL="${MODEL:-/mnt/model/GLM-5.2-w4a8}"
+MODEL="${MODEL:-/mnt/model/DeepSeek-V4-Flash-w8a8-mtp}"
+MODEL_NAME="$(basename "${MODEL%/}")"
 REPO="${REPO:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"
+# trace_replay 用 --model 加载 tokenizer；DeepSeek-V4 需显式 tokenizer-mode
+# （与 server_test_pod.sh 的 --tokenizer-mode deepseek_v4 保持一致）。
+TOKENIZER_MODE="${TOKENIZER_MODE:-}"
+if [[ -z "$TOKENIZER_MODE" && "$MODEL_NAME" == DeepSeek-V4-Flash* ]]; then
+  TOKENIZER_MODE=deepseek_v4
+fi
 # trace 目录：宿主机优先 ~/downloads/traces；pod 里共享目录通常是 /workspace-genet/Downloads
 if [[ -z "${TRACE_DIR:-}" ]]; then
   if [[ -d "$HOME/downloads/traces" ]]; then
@@ -70,12 +77,10 @@ if [[ -z "${TRACE_DIR:-}" ]]; then
 fi
 # 显式 TRACE_FILE 优先。GLM 默认短 trace；长上下文测试需同时提高服务端上限。
 if [[ -z "${TRACE_FILE:-}" ]]; then
-  if [[ "$(basename "${MODEL%/}")" == GLM-5.2-w4a8 ]]; then
-    if [[ -f "$TRACE_DIR/hot_prefix_4k_64_s7.jsonl" ]]; then
-      TRACE_FILE="$TRACE_DIR/hot_prefix_4k_64_s7.jsonl"
-    else
-      TRACE_FILE="$TRACE_DIR/hot_prefix_4k_64_s7.jsonl"
-    fi
+  if [[ "$MODEL_NAME" == GLM-5.2-w4a8 || "$MODEL_NAME" == GLM-5.3* ]]; then
+    TRACE_FILE="$TRACE_DIR/hot_prefix_4k_64_s7.jsonl"
+  elif [[ -f "$TRACE_DIR/hot_prefix_32k_128_t7680_burst0.jsonl" ]]; then
+    TRACE_FILE="$TRACE_DIR/hot_prefix_32k_128_t7680_burst0.jsonl"
   elif [[ -f "$TRACE_DIR/syfi_coding_small_64k_replay.jsonl" ]]; then
     TRACE_FILE="$TRACE_DIR/syfi_coding_small_64k_replay.jsonl"
   elif [[ -f "$TRACE_DIR/syfi_coding_large_64k_replay.jsonl" ]]; then
@@ -168,9 +173,9 @@ stop_server() {
 # ---------------- 服务健康检查 ----------------
 echo "==> [1/3] 检查服务 http://$HOST:$PORT （/health 与 /v1/models）"
 # server_test_pod.sh 有等待 NPU 空闲的逻辑（npu-smi 检查 + kv 缓存清理），端口就绪可能要等较久。
-# 总等待预算 = 前 300s 每 5s 一查（与旧版一致），之后按 15s 一查直到 WAIT_NPU_FREE_SEC；
+# 总等待预算 = 前 300s 每 5s 一查（与旧版一致），之后按 15s 一查直到 WAIT_NPU_FREE_SEC（默认 3600s）；
 # WAIT_NPU_FREE_SEC=0 保持旧的 300s 快速探测；仅 HOST 为本机时启用长等待，远端 server 不归本脚本管。
-WAIT_NPU_FREE_SEC="${WAIT_NPU_FREE_SEC:-900}"
+WAIT_NPU_FREE_SEC="${WAIT_NPU_FREE_SEC:-3600}"
 if [[ ! "$WAIT_NPU_FREE_SEC" =~ ^[0-9]+$ ]]; then
   echo "ERROR: WAIT_NPU_FREE_SEC 必须为非负整数（秒）" >&2
   exit 1
@@ -351,7 +356,7 @@ PY
   RDIR=$(dirname "$REPLAY_TRACE")
   DATASET="$RDIR/$(basename "$REPLAY_TRACE" | cut -d. -f1)_dataset.jsonl"
   MARKER="${DATASET}.cache_marker"
-  CUR_KEY="$MODEL|$(basename "$REPLAY_TRACE")|$(md5sum "$REPLAY_TRACE" 2>/dev/null | cut -d' ' -f1)"
+  CUR_KEY="$MODEL|${TOKENIZER_MODE:-auto}|$(basename "$REPLAY_TRACE")|$(md5sum "$REPLAY_TRACE" 2>/dev/null | cut -d' ' -f1)"
   if [[ "${FORCE_CLEAN:-0}" == "1" ]]; then
     rm -f "$DATASET" "$MARKER"
     echo "    FORCE_CLEAN=1 → 已清理当前 trace 的 prompts 缓存"
@@ -374,6 +379,11 @@ PY
     python -c "import openpyxl; openpyxl.Workbook().save('$REPO/benchmarks/metrics.xlsx')"
   fi
 
+  TOKENIZER_ARGS=()
+  if [[ -n "$TOKENIZER_MODE" ]]; then
+    TOKENIZER_ARGS+=(--tokenizer-mode "$TOKENIZER_MODE")
+  fi
+
   cd "$REPO/benchmarks"
   # 用 if 包裹：压测异常退出不触发 set -e（结果已打印的可自行判断），确保后续 stop_server 仍会执行
   if python ./trace_replay.py \
@@ -381,6 +391,7 @@ PY
     --backend vllm \
     --trace-path "$REPLAY_TRACE" \
     --trace-mode trace \
+    "${TOKENIZER_ARGS[@]}" \
     --host "$HOST" --port "$PORT" \
     --max-concurrency "$MAX_CONCURRENCY" \
     --save-result --save-prompts; then
