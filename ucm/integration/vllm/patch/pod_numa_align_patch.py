@@ -7,9 +7,9 @@ NUMA nodes for the two chips. When UCM places its memfd on the paired node,
 vllm-ascend's later ``migratepages`` has to move multi-GiB cache segments.
 
 This patch reuses vllm-ascend's own ``CpuAlloc`` mapping (CPU pool -> CPU NUMA
-node) so UCM allocates on the exact node vllm-ascend would migrate to. It is
-loaded by ``ucm_pod_numa.pth`` and only touches Cache2's
-``configure_cache_numa``. Cache2 is the only Cache core in this version.
+node) so UCM prefers the node vllm-ascend would migrate to, while retaining
+Cache2's fallback worker geometry. Loaded by ``ucm_pod_numa.pth``, this patch
+only touches ``configure_cache_numa``. Cache2 is the only Cache core in this version.
 """
 
 from ucm.integration.vllm.patch.utils import when_imported
@@ -61,11 +61,10 @@ def patch_cache_config(mod) -> None:
     original = mod.configure_cache_numa
 
     def configure_cache_numa(config, device, device_id, parallel, local_rank):
+        original(config, device, device_id, parallel, local_rank)
         node = vllm_ascend_numa_node(local_rank)
         if node is not None:
             config["cache_detected_numa_node"] = node
-            return
-        return original(config, device, device_id, parallel, local_rank)
 
     configure_cache_numa._ucm_pod_numa_align = True
     mod.configure_cache_numa = configure_cache_numa

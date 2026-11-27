@@ -13,7 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def load_cpu_module(relative_path):
+def load_cpu_module(relative_path, **bindings):
     path = ROOT / relative_path
     source = ast.parse(path.read_text(encoding="utf-8"))
     source.body = [
@@ -24,6 +24,7 @@ def load_cpu_module(relative_path):
     module = ModuleType(path.stem)
     module.__file__ = str(path)
     module.init_logger = Mock(return_value=Mock())
+    module.__dict__.update(bindings)
     exec(compile(source, str(path), "exec"), module.__dict__)
     return module
 
@@ -326,6 +327,26 @@ def test_affinity_works_without_worker_geometry():
     config = {}
     cache_config.configure_cache_numa(config, NS(get_numa_node=lambda _: 6), 0, NS(), 0)
     assert config == {"cache_detected_numa_node": 6}
+
+
+@pytest.mark.parametrize("pod_node,expected_node", [(0, 0), (None, 6)])
+def test_pod_numa_alignment_preserves_cache2_fallback_geometry(pod_node, expected_node):
+    patch = load_cpu_module(
+        "ucm/integration/vllm/patch/pod_numa_align_patch.py",
+        when_imported=lambda _: lambda hook: hook,
+    )
+    patch.vllm_ascend_numa_node = Mock(return_value=pod_node)
+    target = NS(configure_cache_numa=cache_config.configure_cache_numa)
+    patch.patch_cache_config(target)
+    config = {}
+    geometry = parallel(world_size=4, local_world_size=4, tensor_parallel_size=4)
+    target.configure_cache_numa(config, NS(get_numa_node=lambda _: 6), 2, geometry, 2)
+
+    assert config == {
+        "cache_detected_numa_node": expected_node,
+        "cache_fallback_numa_rank": 2,
+        "cache_fallback_numa_rank_count": 4,
+    }
 
 
 @pytest.mark.parametrize("dcp_size", [1, 2])
