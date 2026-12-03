@@ -9,6 +9,7 @@ import sys
 import time
 from collections import defaultdict
 from datetime import datetime
+from pathlib import Path
 from typing import Optional, Union
 
 import aiohttp
@@ -483,6 +484,56 @@ async def request_func(
 
 
 # Send requests by timestamp
+async def sample_store_stats(
+    offset: int,
+    label: str,
+    started_at: float,
+    started_wall: float,
+    replay_done: asyncio.Event,
+    directory: Path,
+) -> None:
+    if offset:
+        try:
+            await asyncio.wait_for(
+                replay_done.wait(), timeout=max(0, started_at + offset - time.monotonic())
+            )
+        except asyncio.TimeoutError:
+            pass
+    if replay_done.is_set():
+        print(f"WARN: UCM Store Stats {label} (+{offset}s) skipped: replay ended", flush=True)
+        return
+
+    script = Path(__file__).resolve().parents[1] / "ucm_store_stats_pod.sh"
+    output = directory / f"store_stats_{label}.prom"
+    temporary = output.with_suffix(".tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as snapshot:
+            # Flush before the subprocess writes through the same file descriptor.
+            snapshot.write(f"# replay_started_at {started_wall:.6f}\n")
+            snapshot.flush()
+            process = await asyncio.create_subprocess_exec(
+                "timeout",
+                "-k",
+                "2s",
+                "30s",
+                "bash",
+                str(script),
+                "snapshot-raw",
+                stdout=snapshot,
+            )
+            if await process.wait() != 0:
+                print(
+                    f"WARN: UCM Store Stats {label} (+{offset}s) failed (exit {process.returncode})",
+                    flush=True,
+                )
+                return
+        temporary.replace(output)
+    except OSError as e:
+        print(f"WARN: UCM Store Stats {label} (+{offset}s) failed: {e}", flush=True)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 async def replay_trace_by_time(
     req_groups: dict, tokenizer: PreTrainedTokenizerBase, args: argparse.Namespace
 ):
@@ -554,6 +605,10 @@ async def replay_trace_by_time(
     print(f"Start time is {start_time}")
     tasks = []
     flat_requests = []
+    stats_at = os.environ.get("BENCH_STORE_STATS_AT")
+    stats_dir = Path(os.environ["BENCH_STORE_STATS_DIR"]) if stats_at else None
+    stats_tasks: list[asyncio.Task[None]] = []
+    replay_done = asyncio.Event()
 
     async def _run_one_request(sample_req):
         sampling_params = {"temperature": 0.9}
@@ -585,6 +640,17 @@ async def replay_trace_by_time(
 
         async def send_group(r=reqs, d=delay):
             await asyncio.sleep(d)
+            if stats_at and stats_dir is not None and not stats_tasks and r:
+                started_at = time.monotonic()
+                started_wall = time.time()
+                stats_tasks.extend(
+                    asyncio.create_task(
+                        sample_store_stats(
+                            int(offset), label, started_at, started_wall, replay_done, stats_dir
+                        )
+                    )
+                    for label, offset in zip(("start", "end"), stats_at.split(","))
+                )
             print(
                 f"Sending request at {time.perf_counter() - start_time:.3f}s with {len(r)} reqs"
             )
@@ -601,7 +667,15 @@ async def replay_trace_by_time(
         tasks.append(asyncio.create_task(send_group(reqs, delay)))
         flat_requests.extend(reqs)
 
-    group_results = await asyncio.gather(*tasks)
+    try:
+        group_results = await asyncio.gather(*tasks)
+    finally:
+        # Wake timers whose target time was outside the replay; let a started scrape
+        # finish before --stop-server, without counting it as benchmark time.
+        replay_done.set()
+        replay_end_time = time.perf_counter()
+        if stats_tasks:
+            await asyncio.gather(*stats_tasks)
 
     if pbar is not None:
         pbar.close()
@@ -629,7 +703,7 @@ async def replay_trace_by_time(
         else None
     )
 
-    benchmark_duration = time.perf_counter() - start_time
+    benchmark_duration = (replay_end_time if stats_tasks else time.perf_counter()) - start_time
     metrics, actual_output_lens = calculate_metrics(
         input_requests=flat_requests,
         outputs=outputs,

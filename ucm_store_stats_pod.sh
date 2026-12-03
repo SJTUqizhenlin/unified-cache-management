@@ -12,6 +12,7 @@
 #
 # 用法：
 #   ./ucm_store_stats_pod.sh                     # 快照模式：立即输出三层全景
+#   ./ucm_store_stats_pod.sh snapshot-raw        # 一次机器可读快照：UCM metrics + 文件数/字节
 #   ./ucm_store_stats_pod.sh snapshot -i 5 -n 10 # 每 5s 输出完整快照，共 10 次
 #   ./ucm_store_stats_pod.sh snapshot -i 5       # 持续完整快照，Ctrl+C 停止
 #   ./ucm_store_stats_pod.sh watch               # 监视模式：每 10s 输出一行增量
@@ -51,13 +52,14 @@ PROBE_SEC=10
 while [[ $# -gt 0 ]]; do
   case "$1" in
     snapshot)  MODE="snapshot" ;;
+    snapshot-raw) MODE="snapshot-raw" ;;
     watch)     MODE="watch" ;;
     probe)     MODE="probe" ;;
     -i)        [[ $# -ge 2 ]] || { echo "ERROR: -i requires seconds" >&2; exit 2; }; INTERVAL="$2"; REPEAT_SNAPSHOT=1; shift ;;
     -n)        [[ $# -ge 2 ]] || { echo "ERROR: -n requires a count" >&2; exit 2; }; MAX_CYCLES="$2"; REPEAT_SNAPSHOT=1; shift ;;
     -t)        PROBE_SEC="$2"; shift ;;
     -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *)         echo "未知参数: $1（支持: snapshot | watch [-i 秒] [-n 次] | probe [-t 秒]）" >&2; exit 2 ;;
+    *)         echo "未知参数: $1（支持: snapshot | snapshot-raw | watch [-i 秒] [-n 次] | probe [-t 秒]）" >&2; exit 2 ;;
   esac
   shift
 done
@@ -116,6 +118,26 @@ fetch_metrics() {
   fi
   grep -q "^ucm:" "$METRICS" || return 1
   return 0
+}
+
+snapshot_raw() {
+  local sampled_at
+  sampled_at=$(date +%s.%N)
+  if ! fetch_metrics; then
+    echo "ERROR: 无法从 $URL 获取 UCM metrics" >&2
+    return 1
+  fi
+  printf '# sampled_at %s\n' "$sampled_at"
+  grep '^ucm:' "$METRICS"
+  if [[ -d "$CACHE_DIR" ]]; then
+    if ! find "$CACHE_DIR" -type f -printf '%s\n' | awk '
+      { count++; bytes += $1 }
+      END { printf "ucm_bench:files %.0f\nucm_bench:file_bytes %.0f\n", count, bytes }
+    '; then
+      echo "ERROR: 无法完成缓存目录扫描: $CACHE_DIR" >&2
+      return 1
+    fi
+  fi
 }
 
 # 汇总所有关键值（快照与监视共用的采集函数）：输出 "key value" 行
@@ -514,8 +536,11 @@ if [[ -f "$UCM_CONFIG" ]]; then
   python3 "$CONFIG_HELPER" --config "$UCM_CONFIG" --detect >/dev/null || exit 1
   POSIX_IO_ENGINE=$(python3 "$CONFIG_HELPER" --config "$UCM_CONFIG" --posix-engine) || POSIX_IO_ENGINE=unknown
 fi
-echo "Posix engine (configured): $POSIX_IO_ENGINE; startup logs determine the running engine if YAML changed after launch."
+if [[ "$MODE" != "snapshot-raw" ]]; then
+  echo "Posix engine (configured): $POSIX_IO_ENGINE; startup logs determine the running engine if YAML changed after launch."
+fi
 case "$MODE" in
+  snapshot-raw) snapshot_raw ;;
   watch)     watch ;;
   probe)     probe ;;
    *)

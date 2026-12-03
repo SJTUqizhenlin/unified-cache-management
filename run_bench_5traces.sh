@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run_bench_5traces.sh — 一键串行跑 TRACE_LIST 中的全部压测（默认 13 组）：
-# 同一套 server 参数（msprof 采集，--msprof-delay 2000 --msprof-duration 200），
+# 同一套 server 参数（默认开启 msprof；--no-msprof 或 MSPROF=0 可关闭），
 # client 逐个回放 hot_prefix trace，每组产出：benchmark 指标快照 + server 日志 +
 # msprof 目录 + mstx 视图目录。
 #
@@ -33,11 +33,14 @@
 # 用法：
 #   ./run_bench_5traces.sh                     # 全部 13 轮
 #   ./run_bench_5traces.sh --rounds 16k,4k     # 只跑指定轮（短名或序号 1-13）
+#   ./run_bench_5traces.sh --store-stats 60,180 # 每轮正式回放开始后 60s / 180s 采样
+#   STORE_STATS=1 ./run_bench_5traces.sh      # 用 STORE_STATS_START / STORE_STATS_END（默认 60 / 180 秒）
+#   ./run_bench_5traces.sh --no-msprof --store-stats 60,180 # 只采集 Store Stats
 #   ./run_bench_5traces.sh --dry-run           # 只打印将执行的轮次
 #
 # 环境变量（透传给 server/client 脚本，全部可选）：
 #   PORT / MODEL / DEVICES / CACHE_DIR / KEEP_CACHE / MAX_CONCURRENCY /
-#   GPU_MEMORY_UTILIZATION / MSPROF_DELAY（默认 600）/ MSPROF_DURATION（默认 200）
+#   GPU_MEMORY_UTILIZATION / MSPROF（默认 1）/ MSPROF_DELAY（默认 800）/ MSPROF_DURATION（默认 200）
 #   WAIT_NPU_FREE_SEC（client 健康检查总预算，默认 3600s；TP8+msprof 冷启动较慢）
 #
 # 换模型：MODEL=/mnt/model/XXX ./run_bench_5traces.sh（server/client 同步切换；
@@ -51,6 +54,8 @@
 #     round_<i>_<trace>/server_*.log     该轮 server 完整 stdout/stderr
 #     round_<i>_<trace>/replay.log       该轮 client/回放完整输出
 #     summary.md / summary.tsv           全部轮次数据总表
+#   Store Stats 启用后：每轮 store_stats_{start,end}.prom 保留原始快照；
+#   store_stats_delta.tsv 在 MSTX 兜底重建前汇总。短轮未到采样点时记为缺失。
 
 set -euo pipefail
 
@@ -59,11 +64,16 @@ PORT="${PORT:-7780}"
 TRACE_DIR="${TRACE_DIR:-/workspace-genet/Downloads}"
 PROF_BASE="${PROF_BASE:-$HOME/ucm-prof/$PORT/bench_$(date +%Y%m%d_%H%M%S)}"
 RESULTS_BASE="${RESULTS_BASE:-$HOME/ucm-bench/$(date +%Y%m%d_%H%M%S)}"
+MSPROF="${MSPROF:-1}"
 # msprof 的 delay 从 msprof 启动算起（不是从 run_bench 开始），必须落在回放阶段内。
 # 本轮 12 个 trace 在 msprof 启动后约 11-27 分钟结束；600s delay + 200s duration
 # 能覆盖每一轮回放（旧默认 2000s 会晚于 4k~256k 轮的结束时间，导致采集不到数据）。
 MSPROF_DELAY="${MSPROF_DELAY:-800}"
 MSPROF_DURATION="${MSPROF_DURATION:-200}"
+# 两个采样点均从每轮正式回放开始计时，不含初始试跑。
+STORE_STATS="${STORE_STATS:-0}"
+STORE_STATS_START="${STORE_STATS_START:-60}"
+STORE_STATS_END="${STORE_STATS_END:-180}"
 WAIT_VIEW_SECS="${WAIT_VIEW_SECS:-900}"   # 每轮结束后等 mstx 视图生成的最长时间
 WAIT_NPU_FREE_SEC="${WAIT_NPU_FREE_SEC:-18000}"  # client 健康检查总预算（TP8+msprof 冷启动较慢）
 MODEL="${MODEL:-/mnt/model/DeepSeek-V4-Flash-w8a8-mtp}"  # 透传 server/client（换模型示例：MODEL=/mnt/model/XXX ./run_bench_5traces.sh）
@@ -100,14 +110,42 @@ TRACE_LIST=(
 # ---------------- 参数解析 ----------------
 ROUNDS=""
 DRY_RUN=0
+STORE_STATS_CLI=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --rounds) ROUNDS="$2"; shift 2 ;;
+    --no-msprof) MSPROF=0; shift ;;
+    --store-stats)
+      if [[ $# -lt 2 || ! "$2" =~ ^(0|[1-9][0-9]{0,8}),([1-9][0-9]{0,8})$ ]]; then
+        echo "Error: --store-stats requires START,END in whole seconds (0 <= START < END)" >&2
+        exit 2
+      fi
+      STORE_STATS=1
+      STORE_STATS_CLI="$2"
+      shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//' | sed -n '1,40p'; exit 0 ;;
-    *) echo "Error: unknown argument '$1' (supported: --rounds LIST | --dry-run)" >&2; exit 2 ;;
+    *) echo "Error: unknown argument '$1' (supported: --rounds LIST | --no-msprof | --store-stats START,END | --dry-run)" >&2; exit 2 ;;
   esac
 done
+
+STORE_STATS_AT=""
+if [[ "$STORE_STATS" != 0 && "$STORE_STATS" != 1 ]]; then
+  echo "Error: STORE_STATS must be 0 or 1" >&2
+  exit 2
+fi
+if [[ "$STORE_STATS" == 1 ]]; then
+  if [[ -n "$STORE_STATS_CLI" ]]; then
+    IFS=',' read -r STORE_STATS_START STORE_STATS_END <<< "$STORE_STATS_CLI"
+  fi
+  if [[ ! "$STORE_STATS_START" =~ ^(0|[1-9][0-9]{0,8})$ ||
+        ! "$STORE_STATS_END" =~ ^[1-9][0-9]{0,8}$ ]] ||
+     (( STORE_STATS_START >= STORE_STATS_END )); then
+    echo "Error: Store Stats requires whole-second offsets (0 <= START < END, at most 9 digits each)" >&2
+    exit 2
+  fi
+  STORE_STATS_AT="$STORE_STATS_START,$STORE_STATS_END"
+fi
 
 log()  { echo "[$(date '+%m-%d %H:%M:%S')] $*"; }
 fail() { echo "[$(date '+%m-%d %H:%M:%S')] ERROR: $*" >&2; exit 1; }
@@ -151,23 +189,37 @@ else
 fi
 
 # ---------------- 预检 ----------------
+[[ "$MSPROF" == 0 || "$MSPROF" == 1 ]] || fail "MSPROF 必须为 0 或 1"
+if [[ "$MSPROF" == 1 ]]; then
+  PROF_LABEL="msprof delay=${MSPROF_DELAY}s duration=${MSPROF_DURATION}s"
+else
+  PROF_LABEL="msprof 关闭"
+fi
 [[ -d "$TRACE_DIR" ]] || fail "trace 目录不存在: $TRACE_DIR"
 for idx in "${selected[@]}"; do
   f="$TRACE_DIR/${TRACE_LIST[$idx]##*|}"
   [[ -f "$f" ]] || fail "trace 不存在: $f"
 done
 if [[ "$DRY_RUN" != 1 ]]; then
-  command -v msprof >/dev/null 2>&1 || fail "msprof 不在 PATH（CANN toolkit）"
+  if [[ "$MSPROF" == 1 ]]; then
+    command -v msprof >/dev/null 2>&1 || fail "msprof 不在 PATH（CANN toolkit）"
+  fi
   if port_in_use "$PORT"; then
     fail "端口 $PORT 已被占用；请先停止旧 server 或换 PORT"
   fi
   # 换模型预检：路径与 config.json 提前验证（server 脚本第 4 步才检查，此时 6 轮
   # 启动开销已白花；trace 长度上限由 client 按服务端 max_model_len 自校验）
   [[ -f "$MODEL/config.json" ]] || fail "模型不存在或 NFS 未挂载: $MODEL（config.json 缺失）"
-  mkdir -p "$PROF_BASE" "$RESULTS_BASE"
+  if [[ "$MSPROF" == 1 ]]; then
+    mkdir -p "$PROF_BASE"
+  fi
+  mkdir -p "$RESULTS_BASE"
 fi
 
-log "运行计划：${#selected[@]} 轮（model=$(basename "${MODEL%/}") | msprof delay=${MSPROF_DELAY}s duration=${MSPROF_DURATION}s）"
+log "运行计划：${#selected[@]} 轮（model=$(basename "${MODEL%/}") | $PROF_LABEL）"
+if [[ -n "$STORE_STATS_AT" ]]; then
+  log "  UCM Store Stats: 每轮正式回放开始后 ${STORE_STATS_AT/,/s 和 }s"
+fi
 for idx in "${selected[@]}"; do
   short="${TRACE_LIST[$idx]%%|*}"
   log "  轮 $((idx + 1)): $short  (${TRACE_LIST[$idx]##*|})"
@@ -219,30 +271,38 @@ for idx in "${selected[@]}"; do
 
   log "=================================================================="
   log "==> 轮 $((idx + 1))/${#selected[@]}: $short（$trace）"
-  log "    msprof: $prof_dir | 结果: $res_dir"
+  server_args=()
+  if [[ "$MSPROF" == 1 ]]; then
+    server_args=(--msprof --msprof-dir "$prof_dir" --msprof-delay "$MSPROF_DELAY"
+      --msprof-duration "$MSPROF_DURATION")
+    log "    msprof: $prof_dir | 结果: $res_dir"
+  else
+    log "    结果: $res_dir"
+  fi
 
   # 1) 启动 server（后台；参数每轮完全一致）
   if port_in_use "$PORT"; then
     fail "端口 $PORT 被占用，无法启动本轮 server"
   fi
   SERVER_OUT="$res_dir/server_start.log"
-  log "    启动 server（UCM + msprof，日志 $SERVER_OUT）..."
+  log "    启动 server（$PROF_LABEL，日志 $SERVER_OUT）..."
   (
     cd "$REPO"
-    ./server_test_pod.sh --msprof \
-      --msprof-dir "$prof_dir" \
-      --msprof-delay "$MSPROF_DELAY" \
-      --msprof-duration "$MSPROF_DURATION"
+    MSPROF="$MSPROF" ./server_test_pod.sh "${server_args[@]}"
   ) > "$SERVER_OUT" 2>&1 &
   SERVER_PID=$!
 
   # 2) client 回放该 trace（内部含健康检查等待；结束自动停 server）
   #    WAIT_NPU_FREE_SEC 放宽：TP8 + msprof 冷启动较慢，默认 900s 余量太小
   REPLAY_OUT="$res_dir/replay.log"
+  if [[ -n "$STORE_STATS_AT" ]]; then
+    rm -f -- "$res_dir/store_stats_start.prom" "$res_dir/store_stats_end.prom"
+  fi
   log "    回放 trace（client_test_pod.sh --replay-only --stop-server，日志 $REPLAY_OUT）..."
   REPLAY_RC=0
   ( cd "$REPO" && TRACE_FILE="$TRACE_DIR/$trace" PORT="$PORT" \
       WAIT_NPU_FREE_SEC="${WAIT_NPU_FREE_SEC:-3600}" \
+      BENCH_STORE_STATS_AT="$STORE_STATS_AT" BENCH_STORE_STATS_DIR="$(cd "$res_dir" && pwd)" \
       ./client_test_pod.sh --replay-only --stop-server ) \
       > "$REPLAY_OUT" 2>&1 || REPLAY_RC=$?
 
@@ -267,7 +327,9 @@ for idx in "${selected[@]}"; do
   [[ -n "$SERVER_TEE_LOG" && -f "$SERVER_TEE_LOG" ]] && cp -f "$SERVER_TEE_LOG" "$res_dir/" || true
 
   # 4) 等 mstx 视图（采集窗口 delay+duration 结束后由监视进程自动生成）
-  wait_mstx_view "$prof_dir" || overall_rc=1
+  if [[ "$MSPROF" == 1 ]]; then
+    wait_mstx_view "$prof_dir" || overall_rc=1
+  fi
 
   # 5) 记录轮目录供汇总
   ROUND_DIRS+=("$res_dir")
@@ -278,14 +340,15 @@ done
 log "=================================================================="
 log "==> 汇总 -> $RESULTS_BASE/summary.{md,tsv}"
 SUMMARY_RC=0
-python3 - "$RESULTS_BASE" "${ROUND_DIRS[@]}" <<'PY' || SUMMARY_RC=$?
+python3 - "$RESULTS_BASE" "$PROF_LABEL" "${ROUND_DIRS[@]}" <<'PY' || SUMMARY_RC=$?
 import os
 import sys
 
 import openpyxl
 
 results_base = sys.argv[1]
-round_dirs = sys.argv[2:]
+prof_label = sys.argv[2]
+round_dirs = sys.argv[3:]
 cols = ["mean_ttft_ms", "p99_ttft_ms", "mean_tpot_ms", "p99_tpot_ms",
         "mean_itl_ms", "p99_itl_ms", "mean_e2el_ms", "p99_e2el_ms",
         "total_input_tokens", "total_output_tokens", "completed requests",
@@ -315,7 +378,7 @@ for rd in round_dirs:
     row["time"] = last[header.index("time")] if "time" in header else None
     rows.append(row)
 
-md = ["# 压测汇总（server 参数一致：msprof delay=2000s duration=200s）", ""]
+md = [f"# 压测汇总（server 参数一致：{prof_label}）", ""]
 md.append("| 轮次 | TTFT mean (ms) | TTFT p99 (ms) | TPOT mean (ms) | TPOT p99 (ms) | "
           "E2EL mean (s) | 请求吞吐 (req/s) | 输出吞吐 (tok/s) | 输入 tok |")
 md.append("|---|---|---|---|---|---|---|---|---|")
@@ -352,11 +415,20 @@ if (( SUMMARY_RC != 0 )); then
   overall_rc=1
 fi
 
+if [[ -n "$STORE_STATS_AT" ]]; then
+  log "==> UCM Store Stats 差值（后减前） -> $RESULTS_BASE/store_stats_delta.tsv"
+  if ! python3 "$REPO/scripts/ucm_store_stats_delta.py" "$RESULTS_BASE/store_stats_delta.tsv" "${ROUND_DIRS[@]}"; then
+    log "WARN: UCM Store Stats 汇总生成失败；继续 MSTX 收尾"
+  fi
+fi
+
 # ---------------- mstx 视图兜底重建 ----------------
 # msprof 的 --watch 有时在 WAIT_VIEW_SECS 内没拼完视图（或 export 失败），
 # 这里在全部轮次结束后对缺失/不完整的轮次再跑一次 --build（脚本幂等；
 # 已完整的轮次直接跳过）。设 MSTX_RETRY=0 可跳过本步骤。
-if [[ "${MSTX_RETRY:-1}" == "1" ]]; then
+if [[ "$MSPROF" == 0 ]]; then
+  log "msprof 已关闭，跳过 MSTX 视图兜底重建"
+elif [[ "${MSTX_RETRY:-1}" == "1" ]]; then
   log "=================================================================="
   log "==> mstx 视图兜底重建（仅处理缺失/不完整的轮次）"
   for idx in "${selected[@]}"; do
@@ -383,6 +455,8 @@ fi
 
 log "=================================================================="
 log "全部轮次执行完毕。结果根目录: $RESULTS_BASE"
-log "msprof 目录:  $PROF_BASE/<round>（各轮 *_mstx_view 可直接用 Insight 导入）"
+if [[ "$MSPROF" == 1 ]]; then
+  log "msprof 目录:  $PROF_BASE/<round>（各轮 *_mstx_view 可直接用 Insight 导入）"
+fi
 (( overall_rc == 0 )) || log "注意：部分轮次有 WARN/失败，见上方日志"
 exit $overall_rc
