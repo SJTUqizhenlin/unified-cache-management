@@ -504,13 +504,11 @@ async def sample_store_stats(
         return
 
     script = Path(__file__).resolve().parents[1] / "ucm_store_stats_pod.sh"
-    output = directory / f"store_stats_{label}.prom"
-    temporary = output.with_suffix(".tmp")
+    raw_output = directory / f"store_stats_{label}.prom"
+    raw_temporary = raw_output.with_suffix(".prom.tmp")
+    text_output = raw_output.with_suffix(".stdout")
     try:
-        with temporary.open("w", encoding="utf-8") as snapshot:
-            # Flush before the subprocess writes through the same file descriptor.
-            snapshot.write(f"# replay_started_at {started_wall:.6f}\n")
-            snapshot.flush()
+        with text_output.open("wb") as snapshot:
             process = await asyncio.create_subprocess_exec(
                 "timeout",
                 "-k",
@@ -518,7 +516,9 @@ async def sample_store_stats(
                 "30s",
                 "bash",
                 str(script),
-                "snapshot-raw",
+                "snapshot",
+                "--raw-output",
+                str(raw_temporary),
                 stdout=snapshot,
             )
             if await process.wait() != 0:
@@ -527,11 +527,13 @@ async def sample_store_stats(
                     flush=True,
                 )
                 return
-        temporary.replace(output)
+        with raw_temporary.open("a", encoding="utf-8") as raw_snapshot:
+            raw_snapshot.write(f"# replay_started_at {started_wall:.6f}\n")
+        raw_temporary.replace(raw_output)
     except OSError as e:
         print(f"WARN: UCM Store Stats {label} (+{offset}s) failed: {e}", flush=True)
     finally:
-        temporary.unlink(missing_ok=True)
+        raw_temporary.unlink(missing_ok=True)
 
 
 async def replay_trace_by_time(

@@ -13,6 +13,7 @@
 # 用法：
 #   ./ucm_store_stats_pod.sh                     # 快照模式：立即输出三层全景
 #   ./ucm_store_stats_pod.sh snapshot-raw        # 一次机器可读快照：UCM metrics + 文件数/字节
+#   ./ucm_store_stats_pod.sh snapshot --raw-output FILE  # 正常输出，同时保存同一次采样的原始数据
 #   ./ucm_store_stats_pod.sh snapshot -i 5 -n 10 # 每 5s 输出完整快照，共 10 次
 #   ./ucm_store_stats_pod.sh snapshot -i 5       # 持续完整快照，Ctrl+C 停止
 #   ./ucm_store_stats_pod.sh watch               # 监视模式：每 10s 输出一行增量
@@ -44,6 +45,7 @@ PORT="${PORT:-7780}"
 CACHE_DIR="${CACHE_DIR:-$HOME/ucm-cache/test}"
 URL="http://$HOST:$PORT/metrics"
 MODE="snapshot"
+RAW_OUTPUT=""
 INTERVAL=10
 MAX_CYCLES=0
 REPEAT_SNAPSHOT=0
@@ -53,13 +55,16 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     snapshot)  MODE="snapshot" ;;
     snapshot-raw) MODE="snapshot-raw" ;;
+    --raw-output)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --raw-output requires a file" >&2; exit 2; }
+      RAW_OUTPUT="$2"; shift ;;
     watch)     MODE="watch" ;;
     probe)     MODE="probe" ;;
     -i)        [[ $# -ge 2 ]] || { echo "ERROR: -i requires seconds" >&2; exit 2; }; INTERVAL="$2"; REPEAT_SNAPSHOT=1; shift ;;
     -n)        [[ $# -ge 2 ]] || { echo "ERROR: -n requires a count" >&2; exit 2; }; MAX_CYCLES="$2"; REPEAT_SNAPSHOT=1; shift ;;
     -t)        PROBE_SEC="$2"; shift ;;
     -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *)         echo "未知参数: $1（支持: snapshot | snapshot-raw | watch [-i 秒] [-n 次] | probe [-t 秒]）" >&2; exit 2 ;;
+    *)         echo "未知参数: $1（支持: snapshot [--raw-output FILE] | snapshot-raw | watch [-i 秒] [-n 次] | probe [-t 秒]）" >&2; exit 2 ;;
   esac
   shift
 done
@@ -69,6 +74,10 @@ if [[ ! "$INTERVAL" =~ ^[1-9][0-9]*$ || ! "$MAX_CYCLES" =~ ^(0|[1-9][0-9]*)$ ]];
 fi
 if [[ "$MODE" == "snapshot" && "$REPEAT_SNAPSHOT" == "0" ]]; then
   MAX_CYCLES=1
+fi
+if [[ -n "$RAW_OUTPUT" && ( "$MODE" != "snapshot" || "$MAX_CYCLES" != 1 ) ]]; then
+  echo "ERROR: --raw-output requires a single snapshot" >&2
+  exit 2
 fi
 
 # ---------------- 工具函数 ----------------
@@ -120,6 +129,10 @@ fetch_metrics() {
   return 0
 }
 
+emit_raw_metrics() {
+  printf '# sampled_at %s\n' "$1" && grep '^ucm:' "$METRICS"
+}
+
 snapshot_raw() {
   local sampled_at
   sampled_at=$(date +%s.%N)
@@ -127,8 +140,7 @@ snapshot_raw() {
     echo "ERROR: 无法从 $URL 获取 UCM metrics" >&2
     return 1
   fi
-  printf '# sampled_at %s\n' "$sampled_at"
-  grep '^ucm:' "$METRICS"
+  emit_raw_metrics "$sampled_at" || return 1
   if [[ -d "$CACHE_DIR" ]]; then
     if ! find "$CACHE_DIR" -type f -printf '%s\n' | awk '
       { count++; bytes += $1 }
@@ -237,6 +249,7 @@ discover_pids() {
 
 # ---------------- 快照输出 ----------------
 snapshot() {
+  local sampled_at metrics_ok=0
   echo "════════════ UCM Store Stats @ $(date '+%F %T') ════════════"
   echo "  server: $HOST:$PORT   cache_dir: $CACHE_DIR"
   if [[ -n "${POD_NAME:-}" || -n "${POD_NAMESPACE:-}" ]]; then
@@ -244,7 +257,9 @@ snapshot() {
   fi
   echo "  Posix engine (configured): $POSIX_IO_ENGINE | config: ${UCM_CONFIG:-unknown}"
   echo
+  sampled_at=$(date +%s.%N)
   if fetch_metrics; then
+    metrics_ok=1
     local v
     declare -A V=()
     while read -r k v; do V[$k]="$v"; done < <(collect)
@@ -306,16 +321,16 @@ snapshot() {
     echo
   fi
 
+  local fc="" fb=""
   echo "── [文件层] $CACHE_DIR"
   if [[ -d "$CACHE_DIR" ]]; then
-    local fc fb fs
     fc=$(find "$CACHE_DIR" -type f 2>/dev/null | wc -l)
     fb=$(find "$CACHE_DIR" -type f -printf '%s\n' 2>/dev/null | awk '{s+=$1} END{printf "%.0f", s+0}')
     echo "  唯一文件: $(fmt_cnt "$fc") 个 / $(fmt_bytes "$fb")"
     echo "  文件大小分布（前3）:"
     find "$CACHE_DIR" -type f -printf '%s\n' 2>/dev/null | sort -n | uniq -c | sort -rn | awk 'NR<=3' | \
       awk '{printf "    %8d 个 × %s\n", $1, $2}'
-    if fetch_metrics && [[ "$fc" -gt 0 ]]; then
+    if (( metrics_ok )) && [[ "$fc" -gt 0 ]]; then
       local ds; ds=$(msum ucm:cache_dump_shards_total "$METRICS")
       awk -v d="$ds" -v c="$fc" 'BEGIN{ if (d>c) printf "  dump %d 次 − 唯一 %d = %d 次覆盖写（重复 block 去重）\n", d, c, d-c }'
     fi
@@ -323,6 +338,16 @@ snapshot() {
     echo "  ✗ 目录不存在"
   fi
   echo
+  if [[ -n "$RAW_OUTPUT" ]]; then
+    (( metrics_ok )) || return 1
+    if ! {
+      emit_raw_metrics "$sampled_at" &&
+        { [[ -z "$fc" ]] || printf 'ucm_bench:files %s\nucm_bench:file_bytes %s\n' "$fc" "$fb"; }
+    } > "$RAW_OUTPUT"; then
+      echo "ERROR: 无法写入原始快照: $RAW_OUTPUT" >&2
+      return 1
+    fi
+  fi
 }
 
 # ---------------- 监视模式 ----------------
@@ -547,7 +572,7 @@ case "$MODE" in
      cycle=0
      while :; do
        discover_pids
-       snapshot
+       snapshot || exit $?
        ((cycle++))
        if (( MAX_CYCLES > 0 && cycle >= MAX_CYCLES )); then break; fi
        sleep "$INTERVAL"
