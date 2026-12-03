@@ -54,8 +54,9 @@
 #     round_<i>_<trace>/server_*.log     该轮 server 完整 stdout/stderr
 #     round_<i>_<trace>/replay.log       该轮 client/回放完整输出
 #     summary.md / summary.tsv           全部轮次数据总表
-#   Store Stats 启用后：每轮 store_stats_{start,end}.prom 保留原始快照；
-#   store_stats_delta.tsv 在 MSTX 兜底重建前汇总。短轮未到采样点时记为缺失。
+#   Store Stats 启用后：每轮 store_stats.log 合并两次完整采样输出；
+#   store_stats_{start,end}.prom 供差分使用，store_stats_delta.tsv 在 MSTX 兜底重建前汇总。
+#   短轮未到采样点时记为缺失。
 
 set -euo pipefail
 
@@ -258,6 +259,25 @@ wait_mstx_view() {  # $1: msprof 输出目录；超时仅告警不失败（视�
   return 1
 }
 
+write_store_stats_log() {
+  local dir="$1" label offset snapshot
+  for label in start end; do
+    if [[ "$label" == start ]]; then
+      offset="$STORE_STATS_START"
+    else
+      offset="$STORE_STATS_END"
+    fi
+    printf '=== Store Stats %s (scheduled +%ss from replay start) ===\n' "$label" "$offset" || return 1
+    snapshot="$dir/store_stats_${label}.prom"
+    if [[ -f "$snapshot" ]]; then
+      cat -- "$snapshot" || return 1
+    else
+      printf 'Snapshot missing; see replay.log for details.\n' || return 1
+    fi
+    printf '\n' || return 1
+  done
+}
+
 declare -a ROUND_DIRS=()
 overall_rc=0
 
@@ -296,7 +316,7 @@ for idx in "${selected[@]}"; do
   #    WAIT_NPU_FREE_SEC 放宽：TP8 + msprof 冷启动较慢，默认 900s 余量太小
   REPLAY_OUT="$res_dir/replay.log"
   if [[ -n "$STORE_STATS_AT" ]]; then
-    rm -f -- "$res_dir/store_stats_start.prom" "$res_dir/store_stats_end.prom"
+    rm -f -- "$res_dir/store_stats_start.prom" "$res_dir/store_stats_end.prom" "$res_dir/store_stats.log"
   fi
   log "    回放 trace（client_test_pod.sh --replay-only --stop-server，日志 $REPLAY_OUT）..."
   REPLAY_RC=0
@@ -305,6 +325,15 @@ for idx in "${selected[@]}"; do
       BENCH_STORE_STATS_AT="$STORE_STATS_AT" BENCH_STORE_STATS_DIR="$(cd "$res_dir" && pwd)" \
       ./client_test_pod.sh --replay-only --stop-server ) \
       > "$REPLAY_OUT" 2>&1 || REPLAY_RC=$?
+
+  if [[ -n "$STORE_STATS_AT" ]]; then
+    if write_store_stats_log "$res_dir" > "$res_dir/store_stats.log"; then
+      log "    Store Stats 快照: $res_dir/store_stats.log"
+    else
+      log "    WARN: 写入 Store Stats 快照日志失败: $res_dir/store_stats.log"
+      overall_rc=1
+    fi
+  fi
 
   if (( REPLAY_RC != 0 )); then
     log "    WARN: client 回放退出码 $REPLAY_RC（详见 $REPLAY_OUT）；继续本轮收尾"
