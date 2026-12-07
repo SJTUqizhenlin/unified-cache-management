@@ -314,6 +314,24 @@ def _record_connector_interface_duration(func):
     return wrapper
 
 
+def _skip_empty_layerwise_hook(work_flag: str):
+    """Bypass per-layer dispatch and instrumentation for ordinary Layerwise."""
+
+    def decorator(func):
+        @wraps(func)
+        def wrapper(self, *args, **kwargs):
+            connector = self.connector
+            if type(connector) is UCMLayerWiseConnector and not getattr(
+                connector, work_flag
+            ):
+                return
+            return func(self, *args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
 def _use_ucm_connector_cpu_affinity() -> bool:
     return (
         os.getenv("VLLM_CPU_AFFINITY") == "1"
@@ -2898,6 +2916,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         self.load_tasks: dict[int, dict[str, Task]] = defaultdict(dict)
         self.use_layerwise = True
         self.need_load = False
+        self._has_layerwise_dump_work = False
         self.dump_total_ptrs: np.ndarray | None = None
         self.request_data: list[tuple[str, list, list, np.ndarray]] = []
         self._failure_req_ids: set[str] = set()
@@ -3239,6 +3258,11 @@ class UCMLayerWiseConnector(UCMDirectConnector):
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
+        assert isinstance(connector_metadata, UCMConnectorMetadata)
+        self._has_layerwise_dump_work = any(
+            request.dump_block_ids[0]
+            for request in connector_metadata.request_meta.values()
+        )
         # vLLM may defer start_load_kv until after forward on steps without
         # synchronous loads. Reset batch state before any attention hooks run.
         self._dumped_layer_ids.clear()
@@ -3251,6 +3275,11 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         self._layerwise_load_bytes = 0
         self._layerwise_save_bytes = 0
         self.dump_total_ptrs = None
+
+    def clear_connector_metadata(self) -> None:
+        super().clear_connector_metadata()
+        self.need_load = False
+        self._has_layerwise_dump_work = False
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         first_layer_load_start = time.perf_counter()
@@ -4379,6 +4408,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         """
         self.connector.start_load_kv(forward_context, **kwargs)
 
+    @_skip_empty_layerwise_hook("need_load")
     @_record_connector_interface_duration
     def wait_for_layer_load(self, layer_name: str) -> None:
         """
@@ -4393,6 +4423,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         """
         self.connector.wait_for_layer_load(layer_name)
 
+    @_skip_empty_layerwise_hook("_has_layerwise_dump_work")
     @traced("ucm.dump.layer")
     @_record_connector_interface_duration
     def save_kv_layer(
