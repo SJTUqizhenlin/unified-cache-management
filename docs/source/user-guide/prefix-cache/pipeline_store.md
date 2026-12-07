@@ -208,7 +208,12 @@ vllm serve Qwen/Qwen2.5-14B-Instruct \
 }'
 ```
 You can also use the Layerwise Connector by adding `"use_layerwise": true` in the `UCM_CONFIG_FILE`.
-for example:
+The ordinary vLLM Layerwise connector skips each per-layer hook independently
+when the current batch has no work for that operation. For example, a decode-only
+batch with no external loads or dumps skips both hooks. End-of-step cleanup still
+polls previously submitted dumps.
+
+For example:
 
 ```yaml
 ucm_connectors:
