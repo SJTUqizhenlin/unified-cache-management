@@ -20,46 +20,16 @@ DEFAULT_IO_SIZE_KIB = 64
 DEFAULT_DURATION_SEC = 30
 
 
-def load_backends(config_path: Path) -> list[Path]:
-    try:
-        import yaml
-    except ImportError as exc:
-        raise ValueError("PyYAML is required to read the UCM config") from exc
-
-    try:
-        with config_path.open(encoding="utf-8") as stream:
-            config = yaml.safe_load(stream)
-    except yaml.YAMLError as exc:
-        raise ValueError(f"invalid YAML in {config_path}: {exc}") from exc
-
-    connectors = config.get("ucm_connectors") if isinstance(config, dict) else None
-    if not isinstance(connectors, list):
-        raise ValueError("UCM config must contain a ucm_connectors list")
-
-    paths: dict[Path, None] = {}
-    for index, connector in enumerate(connectors):
-        settings = (
-            connector.get("ucm_connector_config") if isinstance(connector, dict) else None
-        )
-        if not isinstance(settings, dict):
-            raise ValueError(f"ucm_connectors[{index}].ucm_connector_config must be a mapping")
-        pipeline = settings.get("store_pipeline", "")
-        if not isinstance(pipeline, str) or "Posix" not in pipeline.split("|"):
-            continue
-        backends = settings.get("storage_backends")
-        if not isinstance(backends, str) or not backends:
-            raise ValueError(f"Posix connector {index} needs a storage_backends string")
-        for path in backends.split(":"):
-            if not path or "\x00" in path:
-                raise ValueError(f"invalid storage_backends path for Posix connector {index}")
-            backend = Path(path).resolve(strict=True)
-            if not backend.is_dir():
-                raise ValueError(f"Posix backend is not a directory: {backend}")
-            paths[backend] = None
-
-    if not paths:
-        raise ValueError("no storage_backends found for a Posix store pipeline")
-    return list(paths)
+def resolve_backends(paths: list[str]) -> list[Path]:
+    backends: dict[Path, None] = {}
+    for path in paths:
+        if not path:
+            raise ValueError("--storage-backends requires non-empty directory paths")
+        backend = Path(path).resolve(strict=True)
+        if not backend.is_dir():
+            raise ValueError(f"Posix backend is not a directory: {backend}")
+        backends[backend] = None
+    return list(backends)
 
 
 def run_worker(
@@ -189,7 +159,13 @@ def main() -> int:
         description="Benchmark multi-threaded POSIX file I/O.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("config", nargs="?", default=os.environ.get("UCM_CONFIG"))
+    parser.add_argument(
+        "--storage-backends",
+        nargs="+",
+        required=True,
+        metavar="DIR",
+        help="one or more existing POSIX backend directories",
+    )
     parser.add_argument(
         "--threads", type=int, default=DEFAULT_THREADS, help="maximum threads per phase"
     )
@@ -216,8 +192,6 @@ def main() -> int:
         "--buffered", action="store_true", help="use OS page caching instead of O_DIRECT"
     )
     args = parser.parse_args()
-    if not args.config:
-        parser.error("provide a UCM YAML config path or set UCM_CONFIG")
     if args.threads < 1:
         parser.error("--threads must be positive")
     if args.size_mib < 1 or args.io_size_kib < 1:
@@ -245,7 +219,7 @@ def main() -> int:
             parser.error("O_DIRECT is unavailable on this OS; use --buffered to test page-cached I/O")
 
     try:
-        backends = load_backends(Path(args.config))
+        backends = resolve_backends(args.storage_backends)
         print(f"I/O mode: {'O_DIRECT' if direct_flag else 'buffered (OS page cache)'}")
         print(
             f"Per backend: {args.size_mib} MiB, {args.files} file(s) x {file_size // KIB} KiB, "

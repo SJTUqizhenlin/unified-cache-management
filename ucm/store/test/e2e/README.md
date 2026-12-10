@@ -1,19 +1,18 @@
 # Manual POSIX filesystem benchmark
 
 Run [posix_multifile_bench.py](./posix_multifile_bench.py) on the Linux host
-or pod that uses the target filesystem. It requires Python 3 with PyYAML
-but does not use `fio`. Pass the same YAML config used by UCM, or set
-`UCM_CONFIG`:
+or pod that uses the target filesystem. It uses only the Python 3 standard
+library. Pass the target directories directly:
 
 ```bash
-python3 ucm/store/test/e2e/posix_multifile_bench.py examples/ucm_config_example.yaml
+python3 ucm/store/test/e2e/posix_multifile_bench.py --storage-backends /mnt/nfs/cache
 ```
 
-The script reads `ucm_connectors[].ucm_connector_config.storage_backends`
-for connectors with a `Posix` stage in `store_pipeline`. It tests each
-distinct configured path separately, in config order (multiple backend
-paths in one field are separated by `:`). The paths must already exist
-and be writable. Run outside production traffic: even though the script
+Pass multiple directories as separate arguments after `--storage-backends`;
+quote any path that contains spaces. The script tests each distinct
+directory separately, in command-line order. The paths must already exist
+and be writable. The script does not read UCM YAML or `UCM_CONFIG`.
+Run outside production traffic: even though the script
 does not modify existing cache files, it shares the filesystem with UCM.
 
 Each run tests one file count per backend. The script defaults to
@@ -22,7 +21,7 @@ Each run tests one file count per backend. The script defaults to
 Override the defaults on the command line:
 
 ```bash
-python3 ucm/store/test/e2e/posix_multifile_bench.py examples/ucm_config_example.yaml \
+python3 ucm/store/test/e2e/posix_multifile_bench.py --storage-backends /mnt/nfs/cache \
     --files 256 --size-mib 512 --threads 16 --io-size-kib 128 --duration-sec 60
 ```
 
