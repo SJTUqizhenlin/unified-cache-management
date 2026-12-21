@@ -31,7 +31,6 @@ from vllm.benchmarks.datasets import (
     RandomDataset,
     SampleRequest,
     ShareGPTDataset,
-    SonnetDataset,
     VisionArenaDataset,
 )
 from vllm.benchmarks.lib.endpoint_request_func import (
@@ -240,30 +239,30 @@ def gene_one_req(
             skip_chat_template=args.custom_skip_chat_template,
         )
 
-    elif args.dataset_name == "sonnet":
-        dataset = SonnetDataset(dataset_path=args.dataset_path)
-        # For the "sonnet" dataset, formatting depends on the backend.
-        if args.backend == "openai-chat":
-            input_requests = dataset.sample(
-                num_requests=num_prompts,
-                input_len=req["input_length"],
-                output_len=req["output_length"],
-                prefix_len=args.sonnet_prefix_len,
-                tokenizer=tokenizer,
-                return_prompt_formatted=False,
-            )
-        else:
-            assert (
-                tokenizer.chat_template or tokenizer.default_chat_template
-            ), "Tokenizer/model must have chat template for sonnet dataset."
-            input_requests = dataset.sample(
-                num_requests=num_prompts,
-                input_len=req["input_length"],
-                output_len=req["output_length"],
-                prefix_len=args.sonnet_prefix_len,
-                tokenizer=tokenizer,
-                return_prompt_formatted=True,
-            )
+    # elif args.dataset_name == "sonnet":
+    #     dataset = SonnetDataset(dataset_path=args.dataset_path)
+    #     # For the "sonnet" dataset, formatting depends on the backend.
+    #     if args.backend == "openai-chat":
+    #         input_requests = dataset.sample(
+    #             num_requests=num_prompts,
+    #             input_len=req["input_length"],
+    #             output_len=req["output_length"],
+    #             prefix_len=args.sonnet_prefix_len,
+    #             tokenizer=tokenizer,
+    #             return_prompt_formatted=False,
+    #         )
+    #     else:
+    #         assert (
+    #             tokenizer.chat_template or tokenizer.default_chat_template
+    #         ), "Tokenizer/model must have chat template for sonnet dataset."
+    #         input_requests = dataset.sample(
+    #             num_requests=num_prompts,
+    #             input_len=req["input_length"],
+    #             output_len=req["output_length"],
+    #             prefix_len=args.sonnet_prefix_len,
+    #             tokenizer=tokenizer,
+    #             return_prompt_formatted=True,
+    #         )
 
     elif args.dataset_name == "hf":
         # all following datasets are implemented from the

@@ -65,16 +65,16 @@ PORT="${PORT:-7780}"
 TRACE_DIR="${TRACE_DIR:-/workspace-genet/Downloads}"
 PROF_BASE="${PROF_BASE:-$HOME/ucm-prof/$PORT/bench_$(date +%Y%m%d_%H%M%S)}"
 RESULTS_BASE="${RESULTS_BASE:-$HOME/ucm-bench/$(date +%Y%m%d_%H%M%S)}"
-MSPROF="${MSPROF:-1}"
+MSPROF="${MSPROF:-0}"
 # msprof 的 delay 从 msprof 启动算起（不是从 run_bench 开始），必须落在回放阶段内。
 # 本轮 12 个 trace 在 msprof 启动后约 11-27 分钟结束；600s delay + 200s duration
 # 能覆盖每一轮回放（旧默认 2000s 会晚于 4k~256k 轮的结束时间，导致采集不到数据）。
 MSPROF_DELAY="${MSPROF_DELAY:-800}"
 MSPROF_DURATION="${MSPROF_DURATION:-200}"
 # 两个采样点均从每轮正式回放开始计时，不含初始试跑。
-STORE_STATS="${STORE_STATS:-0}"
+STORE_STATS="${STORE_STATS:-1}"
 STORE_STATS_START="${STORE_STATS_START:-60}"
-STORE_STATS_END="${STORE_STATS_END:-180}"
+STORE_STATS_END="${STORE_STATS_END:-1060}"
 WAIT_VIEW_SECS="${WAIT_VIEW_SECS:-900}"   # 每轮结束后等 mstx 视图生成的最长时间
 WAIT_NPU_FREE_SEC="${WAIT_NPU_FREE_SEC:-18000}"  # client 健康检查总预算（TP8+msprof 冷启动较慢）
 MODEL="${MODEL:-/mnt/model/DeepSeek-V4-Flash-w8a8-mtp}"  # 透传 server/client（换模型示例：MODEL=/mnt/model/XXX ./run_bench_5traces.sh）
@@ -106,6 +106,9 @@ TRACE_LIST=(
   "t4096|hot_prefix_32k_128_t4096_burst0.jsonl"
   "t7680|hot_prefix_32k_128_t7680_burst0.jsonl"
   "t15360|hot_prefix_32k_128_t15360_burst0.jsonl"
+  "s64m|syfi_coding_middle_64k_replay_10ms.jsonl"
+  "s64s|syfi_coding_small_64k_replay_10ms.jsonl"
+  "s64l|syfi_coding_large_64k_replay_10ms.jsonl"
 )
 
 # ---------------- 参数解析 ----------------

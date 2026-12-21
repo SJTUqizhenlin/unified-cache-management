@@ -65,6 +65,8 @@ UCM_ENABLED=1
 CACHE_DIR="${CACHE_DIR:-$HOME/ucm-cache/test}"
 MODEL="${MODEL:-/mnt/model/DeepSeek-V4-Flash-w8a8-mtp}"
 MODEL_NAME="$(basename "${MODEL%/}")"
+# NPU 平台：A5（默认配置）或 A2（新配置）
+NPU_PLATFORM="${NPU_PLATFORM:-A5}"
 DEVICES="${DEVICES:-0,1,2,3,4,5,6,7}"
 PORT="${PORT:-7780}"
 REPO="${REPO:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"
@@ -261,6 +263,10 @@ if ! [[ "$NPU_BUSY_RETRY_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if ! [[ "$NPU_BUSY_MAX_RETRIES" =~ ^[0-9]+$ ]]; then
   echo "ERROR: NPU_BUSY_MAX_RETRIES 必须是非负整数，当前: $NPU_BUSY_MAX_RETRIES" >&2
+  exit 2
+fi
+if [[ "$NPU_PLATFORM" != "A2" && "$NPU_PLATFORM" != "A5" ]]; then
+  echo "ERROR: NPU_PLATFORM 只能是 A2 或 A5，当前: $NPU_PLATFORM" >&2
   exit 2
 fi
 
@@ -749,7 +755,21 @@ elif [[ "$MODEL_NAME" == DeepSeek-V4.1-Flash* ]]; then
   # 注意：--tensor-parallel-size 1 必须排在 VLLM_CMD 里硬编码的 --tensor-parallel-size "$TP"
   # 之后（argparse 后者生效），把 DP8/TP1 覆盖到按卡数推导出的 TP 上。
   export VLLM_USE_V2_MODEL_RUNNER="${VLLM_USE_V2_MODEL_RUNNER:-1}"
-  export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-CCU_SCHED}"
+  if [[ "$NPU_PLATFORM" == "A2" ]]; then
+    export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-AIV}"
+    DEFAULT_DATA_PARALLEL_SIZE=1
+    DEFAULT_TENSOR_PARALLEL_SIZE=8
+    DEFAULT_QUANTIZATION=ascend
+    DEFAULT_ENGRAM_DP_SHARED_MEMORY=false
+    DEFAULT_ENABLE_DSPARK=0
+  else
+    export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-CCU_SCHED}"
+    DEFAULT_DATA_PARALLEL_SIZE=8
+    DEFAULT_TENSOR_PARALLEL_SIZE=1
+    DEFAULT_QUANTIZATION=deepseek_v4_fp8
+    DEFAULT_ENGRAM_DP_SHARED_MEMORY=true
+    DEFAULT_ENABLE_DSPARK=1
+  fi
   export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-1600}"
   export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-1200}"
   export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-2040}"
@@ -757,18 +777,20 @@ elif [[ "$MODEL_NAME" == DeepSeek-V4.1-Flash* ]]; then
   export OMP_PROC_BIND="${OMP_PROC_BIND:-false}"
   export OMP_NUM_THREADS="${OMP_NUM_THREADS:-10}"
   DEFAULT_MAX_MODEL_LEN=1048576
-  DEFAULT_GPU_MEMORY_UTILIZATION=0.90
+  DEFAULT_GPU_MEMORY_UTILIZATION=0.9
   COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
   ADDITIONAL_CONFIG="{\"enable_cpu_binding\": $CPU_BINDING_JSON,\"multistream_engram_overlap\": true,\"multistream_overlap_shared_expert\": true,\"multistream_dsv4_dsa_overlap\": true,\"combine_quant_mode\": 4}"
-  MODEL_ARGS+=(--quantization deepseek_v4_fp8 --enable-expert-parallel
-    --data-parallel-size "${DATA_PARALLEL_SIZE:-8}"
-    --tensor-parallel-size 1
+  MODEL_ARGS+=(
+    --quantization "$DEFAULT_QUANTIZATION"
+    --enable-expert-parallel
+    --data-parallel-size "${DATA_PARALLEL_SIZE:-$DEFAULT_DATA_PARALLEL_SIZE}"
+    --tensor-parallel-size "$DEFAULT_TENSOR_PARALLEL_SIZE"
     --tokenizer-mode deepseek_v41 --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41
     --enable-auto-tool-choice
-    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
+    --engram-config "{\"cpu_offload\":true,\"dp_shared_memory\":$DEFAULT_ENGRAM_DP_SHARED_MEMORY}"
     --max-num-seqs "${MAX_NUM_SEQS:-64}"
     --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-4096}")
-  if [[ "${ENABLE_DSPARK:-1}" == "1" ]]; then
+  if [[ "${ENABLE_DSPARK:-$DEFAULT_ENABLE_DSPARK}" == "1" ]]; then
     MODEL_ARGS+=(--speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":false}')
   fi
 elif [[ "$MODEL_NAME" == DeepSeek-V4-Flash* ]]; then
