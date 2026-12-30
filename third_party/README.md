@@ -39,7 +39,7 @@ cmake --build third_party/mooncake/build-metadata \
 
 bash benchmarks/mooncake_metadata/run.sh third_party/mooncake/build-metadata \
   --clients=8 --prefill_keys=1000000 --batches=10000 --read_percent=80 \
-  --batch_size=32 --get_begin=0 --get_end=1000000 \
+  --batch_size=32 --key_bytes=64 \
   --put_rate=250 --get_rate=1000
 ```
 
@@ -58,8 +58,12 @@ bash benchmarks/mooncake_metadata/run.sh third_party/mooncake/build-metadata \
   checks that each `BatchUpsertStart` reuses the prefilled buffer address
   before issuing `BatchUpsertEnd`; `PUT in_place` counts confirmed overwrites.
   No keys are inserted during measurement; process RSS may still fluctuate.
-- Get samples uniformly with replacement from `[get_begin, get_end)`, defaulting
-  to the prefilled range. It uses `BatchGetReplicaListReadOnly`: the server
+- Get samples uniformly with replacement from `[get_begin, get_end)`. Leave
+  `--get_end` unset or set it to `0` to follow `--prefill_keys` each run
+  (with the default `--get_begin=0`, this is the whole prefilled range).
+  A positive `--get_end` overrides it, for example to measure misses. The
+  startup line reports the effective range and `get_end_source`.
+  Get uses `BatchGetReplicaListReadOnly`: the server
   returns replica descriptors over TCP without granting a lease. The client
   runs Mooncake's replica selector over the response, picks a complete
   replica, and builds a read plan from its memory, NoF, SharedKV, local disk,
@@ -68,7 +72,11 @@ bash benchmarks/mooncake_metadata/run.sh third_party/mooncake/build-metadata \
   Readers and writers can still contend on the same key. A key temporarily
   unreadable during an overwrite is counted in `misses` and separately in
   `not_ready`; an unwritten key is a miss but not `not_ready`.
-- Keys are ASCII `metadata-bench/<id>`. `object_bytes` (1,024 by default) is
+- `--key_bytes` sets the exact ASCII key length for prefill, PUT and GET,
+  including the `metadata-bench/` prefix. The decimal ID is left-padded with
+  zeros. The default is 64 bytes; use 34 for a UCM-length comparison. Widths
+  too small for the largest prefilled or queried ID are rejected up front.
+  `object_bytes` (1,024 by default) is
   the virtual space reserved per key. Prefill uses `BatchPutStart` and
   `BatchPutEnd`; neither phase transfers payload data.
 - `put_rate` and `get_rate` cap global batch starts per second for each
@@ -91,7 +99,8 @@ bash benchmarks/mooncake_metadata/run.sh third_party/mooncake/build-metadata \
 
 Run `bash benchmarks/mooncake_metadata/smoke.sh third_party/mooncake/build-metadata`
 to check prefill isolation, fixed-key overwrites, mixed batch counts, measured
-pacing, plan counters, RSS, and Get-only misses with real RPCs. With
+pacing, plan counters, automatic and explicit query ranges, RSS, and Get-only
+misses with real RPCs. With
 `BUILD_UNIT_TESTS=ON`, build `ucm_mooncake_descriptor_plan_test` and run
 `ctest --test-dir third_party/mooncake/build-metadata -R '^ucm_mooncake_descriptor_plan_test$'`
-to exercise replica selection and synthetic storage descriptors.
+to exercise fixed-width keys, replica selection and synthetic storage descriptors.

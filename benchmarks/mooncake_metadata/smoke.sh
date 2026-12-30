@@ -8,9 +8,10 @@ fi
 launcher=$(dirname "${BASH_SOURCE[0]}")/run.sh
 
 result=$(bash "$launcher" "$1" --clients=3 --prefill_keys=19 --batches=10 \
-    --read_percent=70 --batch_size=4 --get_begin=18 --get_end=19 \
+    --read_percent=70 --batch_size=4 --key_bytes=34 --get_begin=18 \
     --put_rate=20 --get_rate=20)
 printf '%s\n' "$result"
+grep -Fq 'key_bytes=34 get_range=[18,19) get_end_source=prefill' <<<"$result"
 grep -qx 'PREFILL keys=19' <<<"$result"
 grep -q '^MIXED batches=10 put_batches=3 get_batches=7 ' <<<"$result"
 grep -q '^PUT batches=3 keys=12 committed=12 in_place=12 ' <<<"$result"
@@ -46,6 +47,7 @@ awk '
 result=$(bash "$launcher" "$1" --clients=2 --prefill_keys=20 --puts=0 \
     --gets=3 --batch_size=2 --get_begin=20 --get_end=21)
 printf '%s\n' "$result"
+grep -Fq 'key_bytes=64 get_range=[20,21) get_end_source=explicit' <<<"$result"
 grep -q '^GET batches=3 keys=6 hits=0 misses=6 ' <<<"$result"
 grep -Eq '^GET .* planned=0 planned_bytes=0 descriptor_digest=0$' <<<"$result"
 if grep -q '^PUT ' <<<"$result"; then
@@ -54,7 +56,8 @@ if grep -q '^PUT ' <<<"$result"; then
 fi
 
 result=$(bash "$launcher" "$1" --clients=1 --prefill_keys=1 --batches=8 \
-    --read_percent=50 --batch_size=1 --get_begin=1 --get_end=2)
+    --read_percent=50 --batch_size=1 --get_end=0)
 printf '%s\n' "$result"
+grep -Fq 'get_range=[0,1) get_end_source=prefill' <<<"$result"
 grep -q '^PUT batches=4 keys=4 committed=4 in_place=4 ' <<<"$result"
-grep -q '^GET batches=4 keys=4 hits=0 misses=4 not_ready=0 ' <<<"$result"
+grep -q '^GET batches=4 keys=4 hits=4 misses=0 not_ready=0 ' <<<"$result"

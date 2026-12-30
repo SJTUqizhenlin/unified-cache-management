@@ -22,6 +22,7 @@
 
 #include "descriptor_plan.h"
 #include "master_client.h"
+#include "workload_keys.h"
 
 DEFINE_string(master, "127.0.0.1:50051", "Master RPC address");
 DEFINE_uint32(master_pid, 0, "Local Master PID for phase-boundary RSS readings");
@@ -32,9 +33,10 @@ DEFINE_uint32(read_percent, 80, "Percent of mixed batches that are Get");
 DEFINE_uint64(puts, 1000, "Measured in-place Upsert batches in explicit-count mode");
 DEFINE_uint64(gets, 1000, "Measured Get batches in explicit-count mode");
 DEFINE_uint32(batch_size, 32, "Keys per Put or Get batch");
+DEFINE_uint32(key_bytes, 64, "Exact ASCII key length in bytes, including prefix");
 DEFINE_uint64(get_begin, 0, "First query key ID (inclusive)");
 DEFINE_uint64(get_end, 0,
-              "Last query key ID (exclusive); 0 means prefill_keys");
+              "Last query key ID (exclusive); unset or 0 follows --prefill_keys");
 DEFINE_uint64(put_rate, 0, "Global Put batches/s; 0 means unlimited");
 DEFINE_uint64(get_rate, 0, "Global Get batches/s; 0 means unlimited");
 DEFINE_uint64(object_bytes, 1024, "Virtual allocation size per key");
@@ -52,7 +54,7 @@ constexpr uintptr_t kBase = 0x200000000ULL;
 constexpr uint64_t kGiB = 1ULL << 30;
 
 std::string Key(uint64_t index) {
-    return "metadata-bench/" + std::to_string(index);
+    return metadata_bench::FormatKey(index, FLAGS_key_bytes);
 }
 
 void ValidateCount(uint64_t count, uint64_t batch_size) {
@@ -510,10 +512,13 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("each writer needs a full batch of prefilled keys; "
                                         "raise --prefill_keys or lower --clients or --batch_size");
         }
-        const auto get_end = FLAGS_get_end ? FLAGS_get_end : FLAGS_prefill_keys;
+        const bool get_end_from_prefill = FLAGS_get_end == 0;
+        const auto get_end = get_end_from_prefill ? FLAGS_prefill_keys : FLAGS_get_end;
         if (count.gets && FLAGS_get_begin >= get_end) {
             throw std::invalid_argument("Get requires a nonempty [get_begin, get_end)");
         }
+        const auto key_limit = std::max(FLAGS_prefill_keys, count.gets ? get_end : 0);
+        (void)Key(key_limit ? key_limit - 1 : 0);
         const auto max_segment =
             (std::numeric_limits<uintptr_t>::max() - kBase) / FLAGS_clients;
         const auto prefill_batches = FLAGS_prefill_keys / FLAGS_batch_size +
@@ -552,8 +557,11 @@ int main(int argc, char** argv) {
             }
         });
         std::cout << "clients=" << clients.size()
-                  << " batch_size=" << FLAGS_batch_size << " get_range=["
-                  << FLAGS_get_begin << ',' << get_end << ") put_rate="
+                  << " batch_size=" << FLAGS_batch_size
+                  << " key_bytes=" << FLAGS_key_bytes << " get_range=["
+                  << FLAGS_get_begin << ',' << get_end << ") get_end_source="
+                  << (get_end_from_prefill ? "prefill" : "explicit")
+                  << " put_rate="
                   << FLAGS_put_rate << " get_rate=" << FLAGS_get_rate
                   << " virtual_bytes_per_client=" << segment_bytes << std::endl;
         Prefill(clients, prefill_batches, addresses, failed);

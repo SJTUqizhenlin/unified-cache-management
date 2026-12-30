@@ -5,10 +5,11 @@ usage() {
     cat <<'EOF'
 Usage: bash run.sh MOONCAKE_BUILD_DIR [benchmark flags]
 
-Flags: --clients=N --prefill_keys=N --batch_size=N
+Flags: --clients=N --prefill_keys=N --batch_size=N --key_bytes=N
        --batches=N --read_percent=N (or --puts=N --gets=N)
        --get_begin=N --get_end=N --put_rate=N --get_rate=N
        --object_bytes=N --seed=N
+Defaults: key_bytes=64; unset or zero get_end follows prefill_keys.
 Environment: MASTER_PORT (50051), METRICS_PORT (51051),
              MASTER_RPC_THREADS (16), MASTER_LOG (a temporary file by default)
 EOF

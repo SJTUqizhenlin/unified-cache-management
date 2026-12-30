@@ -1,10 +1,25 @@
 #include <gtest/gtest.h>
 
 #include "descriptor_plan.h"
+#include "workload_keys.h"
 
 namespace metadata_bench {
 namespace {
 using namespace mooncake;
+
+TEST(WorkloadKeys, DifferentIdsUseTheSameWidthWithoutCollisions) {
+    const auto first = FormatKey(0, 34);
+    const auto last = FormatKey(999999, 34);
+    EXPECT_EQ(first, "metadata-bench/" + std::string(19, '0'));
+    EXPECT_EQ(last, "metadata-bench/" + std::string(13, '0') + "999999");
+    EXPECT_EQ(FormatKey(0, 64).size(), 64);
+    EXPECT_EQ(FormatKey(999999, 64).size(), 64);
+}
+
+TEST(WorkloadKeys, RejectsWidthThatCannotRepresentTheId) {
+    EXPECT_THROW(FormatKey(999999, 20), std::invalid_argument);
+    EXPECT_EQ(FormatKey(999999, 21), "metadata-bench/999999");
+}
 
 Replica::Descriptor Memory(const std::string& endpoint, uintptr_t address,
                            ReplicaStatus status) {
