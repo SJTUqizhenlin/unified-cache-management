@@ -5,7 +5,8 @@ usage() {
     cat <<'EOF'
 Usage: bash run.sh MOONCAKE_BUILD_DIR [benchmark flags]
 
-Flags: --clients=N --puts=N --gets=N --batch_size=N
+Flags: --clients=N --prefill_keys=N --batch_size=N
+       --batches=N --read_percent=N (or --puts=N --gets=N)
        --get_begin=N --get_end=N --put_rate=N --get_rate=N
        --object_bytes=N --seed=N
 Environment: MASTER_PORT (50051), METRICS_PORT (51051),
@@ -39,8 +40,8 @@ if ! command -v curl >/dev/null; then
 fi
 for arg in "$@"; do
     case "$arg" in
-        --master|--master=*|-master|-master=*|--flagfile|--flagfile=*|-flagfile|-flagfile=*|--fromenv*|-fromenv*|--tryfromenv*|-tryfromenv*)
-            printf 'The launcher owns the Master endpoint; unsupported flag: %s\n' "$arg" >&2
+        --master|--master=*|-master|-master=*|--master_pid|--master_pid=*|-master_pid|-master_pid=*|--flagfile|--flagfile=*|-flagfile|-flagfile=*|--fromenv*|-fromenv*|--tryfromenv*|-tryfromenv*)
+            printf 'The launcher owns the Master settings; unsupported flag: %s\n' "$arg" >&2
             exit 2
             ;;
     esac
@@ -106,7 +107,7 @@ if (( ! ready )); then
     exit 1
 fi
 
-"$benchmark" --master="127.0.0.1:$master_port" "$@" &
+"$benchmark" --master="127.0.0.1:$master_port" --master_pid="$master_pid" "$@" &
 bench_pid=$!
 status=0
 wait "$bench_pid" || status=$?
@@ -114,9 +115,5 @@ bench_pid=
 if ! kill -0 "$master_pid" 2>/dev/null; then
     printf 'Master exited during the run; see %s\n' "$master_log" >&2
     exit 1
-fi
-if [[ -r /proc/$master_pid/status ]]; then
-    awk '$1 == "VmHWM:" { print "master_peak_rss_kib=" $2 }' \
-        "/proc/$master_pid/status"
 fi
 exit "$status"

@@ -7,28 +7,54 @@ if [[ $# != 1 ]]; then
 fi
 launcher=$(dirname "${BASH_SOURCE[0]}")/run.sh
 
-result=$(bash "$launcher" "$1" --clients=3 --puts=5 --gets=7 --batch_size=4 \
-    --get_begin=19 --get_end=20 --put_rate=20 --get_rate=20)
+result=$(bash "$launcher" "$1" --clients=3 --prefill_keys=19 --batches=10 \
+    --read_percent=70 --batch_size=4 --get_begin=18 --get_end=19 \
+    --put_rate=20 --get_rate=20)
 printf '%s\n' "$result"
-grep -q '^PUT batches=5 keys=20 committed=20 ' <<<"$result"
-grep -q '^GET batches=7 keys=28 hits=28 misses=0 ' <<<"$result"
+grep -qx 'PREFILL keys=19' <<<"$result"
+grep -q '^MIXED batches=10 put_batches=3 get_batches=7 ' <<<"$result"
+grep -q '^PUT batches=3 keys=12 committed=12 in_place=12 ' <<<"$result"
+grep -Eq '^PUT .* planned=12 planned_bytes=12288 descriptor_digest=[0-9]+$' <<<"$result"
+grep -q '^GET batches=7 keys=28 ' <<<"$result"
+grep -Eq '^master_rss_mixed_begin_kib=[1-9][0-9]* master_rss_mixed_end_kib=[1-9][0-9]*$' \
+    <<<"$result"
 awk '
-    $1 == "PUT" || $1 == "GET" {
+    $1 == "PREFILL" { prefill = NR; if (NF != 2) exit 1 }
+    $1 == "MIXED" {
+        if (!prefill || prefill >= NR) exit 1
         for (i = 2; i <= NF; i++) {
             if ($i ~ /^seconds=/) {
                 elapsed = substr($i, 9) + 0
-                if (elapsed >= ($1 == "PUT" ? 0.2 : 0.3)) checked++
+                if (elapsed >= 0.3) checked++
             }
         }
     }
-    END { exit checked != 2 }
+    $1 == "GET" {
+        split($4, hits, "=")
+        split($5, misses, "=")
+        split($6, not_ready, "=")
+        for (i = 7; i <= NF; i++) {
+            if ($i ~ /^planned=/) planned = substr($i, 9) + 0
+            if ($i ~ /^planned_bytes=/) bytes = substr($i, 15) + 0
+        }
+        if (hits[2] + not_ready[2] == 28 && misses[2] == not_ready[2] &&
+            planned == hits[2] && bytes == 1024 * planned) reads++
+    }
+    END { if (checked != 1 || reads != 1) exit 1 }
 ' <<<"$result"
 
-result=$(bash "$launcher" "$1" --clients=2 --puts=0 --gets=3 --batch_size=2 \
-    --get_begin=20 --get_end=21)
+result=$(bash "$launcher" "$1" --clients=2 --prefill_keys=20 --puts=0 \
+    --gets=3 --batch_size=2 --get_begin=20 --get_end=21)
 printf '%s\n' "$result"
 grep -q '^GET batches=3 keys=6 hits=0 misses=6 ' <<<"$result"
+grep -Eq '^GET .* planned=0 planned_bytes=0 descriptor_digest=0$' <<<"$result"
 if grep -q '^PUT ' <<<"$result"; then
     echo 'Get-only run unexpectedly executed Put' >&2
     exit 1
 fi
+
+result=$(bash "$launcher" "$1" --clients=1 --prefill_keys=1 --batches=8 \
+    --read_percent=50 --batch_size=1 --get_begin=1 --get_end=2)
+printf '%s\n' "$result"
+grep -q '^PUT batches=4 keys=4 committed=4 in_place=4 ' <<<"$result"
+grep -q '^GET batches=4 keys=4 hits=0 misses=4 not_ready=0 ' <<<"$result"

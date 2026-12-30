@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -16,18 +17,24 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
+#include "descriptor_plan.h"
 #include "master_client.h"
 
 DEFINE_string(master, "127.0.0.1:50051", "Master RPC address");
+DEFINE_uint32(master_pid, 0, "Local Master PID for phase-boundary RSS readings");
 DEFINE_uint32(clients, 4, "Logical clients (one virtual segment each)");
-DEFINE_uint64(puts, 1000, "Total number of logical Put batches");
-DEFINE_uint64(gets, 1000, "Total number of GetReplicaList batches");
+DEFINE_uint64(prefill_keys, 1000000, "Unique keys to insert before measurement");
+DEFINE_uint64(batches, 0, "Mixed batches; 0 uses --puts and --gets");
+DEFINE_uint32(read_percent, 80, "Percent of mixed batches that are Get");
+DEFINE_uint64(puts, 1000, "Measured in-place Upsert batches in explicit-count mode");
+DEFINE_uint64(gets, 1000, "Measured Get batches in explicit-count mode");
 DEFINE_uint32(batch_size, 32, "Keys per Put or Get batch");
 DEFINE_uint64(get_begin, 0, "First query key ID (inclusive)");
 DEFINE_uint64(get_end, 0,
-              "Last query key ID (exclusive); 0 means puts * batch_size");
+              "Last query key ID (exclusive); 0 means prefill_keys");
 DEFINE_uint64(put_rate, 0, "Global Put batches/s; 0 means unlimited");
 DEFINE_uint64(get_rate, 0, "Global Get batches/s; 0 means unlimited");
 DEFINE_uint64(object_bytes, 1024, "Virtual allocation size per key");
@@ -35,7 +42,9 @@ DEFINE_uint64(seed, 42, "Seed for uniform query sampling");
 
 namespace {
 using Clock = std::chrono::steady_clock;
+using metadata_bench::PlanStats;
 using mooncake::ErrorCode;
+using mooncake::ReplicaStatus;
 using mooncake::ReplicaType;
 using namespace std::chrono_literals;
 
@@ -52,6 +61,11 @@ void ValidateCount(uint64_t count, uint64_t batch_size) {
     }
 }
 
+struct ReadCounts {
+    uint64_t not_ready = 0;
+    PlanStats plans;
+};
+
 class Client {
    public:
     Client(uint32_t index, uint64_t segment_bytes)
@@ -62,6 +76,7 @@ class Client {
         }
         segment_.id = mooncake::generate_uuid();
         segment_.name = "metadata-bench-" + std::to_string(index);
+        local_endpoints_.insert(segment_.name);
         segment_.te_endpoint = segment_.name;
         segment_.base = kBase + index * segment_bytes;
         segment_.size = segment_bytes;
@@ -86,31 +101,54 @@ class Client {
                result->client_status != mooncake::ClientStatus::NEED_REMOUNT;
     }
 
-    uint64_t Put(const std::vector<std::string>& keys) {
+    PlanStats Write(const std::vector<std::string>& keys,
+                    const std::vector<uint64_t>& ids,
+                    std::vector<uintptr_t>& addresses, bool overwrite) {
+        const char* start_op = overwrite ? "BatchUpsertStart" : "BatchPutStart";
+        const char* end_op = overwrite ? "BatchUpsertEnd" : "BatchPutEnd";
         std::vector<std::vector<uint64_t>> sizes(keys.size(),
                                                  {FLAGS_object_bytes});
         mooncake::ReplicateConfig config;
         config.replica_num = 1;
         config.preferred_segments = {segment_.name};
-        const auto started = rpc_.BatchPutStart(keys, sizes, config);
-        CheckSize("BatchPutStart", keys.size(), started.size());
+        const auto started = overwrite ? rpc_.BatchUpsertStart(keys, sizes, config)
+                                       : rpc_.BatchPutStart(keys, sizes, config);
+        CheckSize(start_op, keys.size(), started.size());
         std::vector<mooncake::ObjectMeta> objects;
         std::vector<std::string> allocated;
+        std::string start_error;
+        PlanStats plans;
         for (size_t i = 0; i < keys.size(); ++i) {
-            if (started[i]) {
-                allocated.push_back(keys[i]);
-                objects.emplace_back(keys[i], std::nullopt);
+            if (!started[i]) {
+                start_error = mooncake::toString(started[i].error());
+                continue;
             }
-        }
-        for (const auto& result : started) {
-            if (!result) {
-                Revoke(allocated);
-                throw std::runtime_error("BatchPutStart: " +
-                                         mooncake::toString(result.error()));
+            allocated.push_back(keys[i]);
+            objects.emplace_back(keys[i], std::nullopt);
+            const auto& replicas = *started[i];
+            if (replicas.size() != 1 || !replicas.front().is_memory_replica() ||
+                replicas.front().status != ReplicaStatus::PROCESSING) {
+                start_error = "expected one processing memory replica for " + keys[i];
+                continue;
             }
+            const auto plan = metadata_bench::PlanReplica(replicas.front());
+            if (!plan.address_or_offset || plan.bytes != FLAGS_object_bytes ||
+                plan.endpoint_or_path.empty()) {
+                start_error = "invalid destination descriptor for " + keys[i];
+            } else if (overwrite && plan.address_or_offset != addresses[ids[i]]) {
+                start_error = "did not reuse prefilled allocation for " + keys[i];
+            } else if (!overwrite && !addresses.empty()) {
+                addresses[ids[i]] = plan.address_or_offset;
+            }
+            if (overwrite) plans.Add(keys[i], plan);
         }
-        const auto ended = rpc_.BatchPutEnd(objects, ReplicaType::MEMORY);
-        CheckSize("BatchPutEnd", keys.size(), ended.size());
+        if (!start_error.empty()) {
+            Revoke(allocated, overwrite);
+            throw std::runtime_error(std::string(start_op) + ": " + start_error);
+        }
+        const auto ended = overwrite ? rpc_.BatchUpsertEnd(objects)
+                                     : rpc_.BatchPutEnd(objects, ReplicaType::MEMORY);
+        CheckSize(end_op, keys.size(), ended.size());
         allocated.clear();
         std::optional<ErrorCode> error;
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -120,28 +158,44 @@ class Client {
             }
         }
         if (error) {
-            Revoke(allocated);
-            throw std::runtime_error("BatchPutEnd: " +
+            Revoke(allocated, overwrite);
+            throw std::runtime_error(std::string(end_op) + ": " +
                                      mooncake::toString(*error));
         }
-        return keys.size();
+        return plans;
     }
 
-    uint64_t Get(const std::vector<std::string>& keys) {
-        const auto results = rpc_.BatchGetReplicaList(keys);
-        CheckSize("BatchGetReplicaList", keys.size(), results.size());
-        uint64_t hits = 0;
-        for (const auto& result : results) {
-            if (result && !result->replicas.empty()) {
-                ++hits;
-            } else if (result || result.error() != ErrorCode::OBJECT_NOT_FOUND) {
-                throw std::runtime_error(
-                    result ? "BatchGetReplicaList: empty replica list"
-                           : "BatchGetReplicaList: " +
-                                 mooncake::toString(result.error()));
+    ReadCounts Get(const std::vector<std::string>& keys) {
+        const auto results = rpc_.BatchGetReplicaListReadOnly(keys);
+        CheckSize("BatchGetReplicaListReadOnly", keys.size(), results.size());
+        ReadCounts counts;
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto& result = results[i];
+            if (!result) {
+                if (result.error() == ErrorCode::OBJECT_NOT_FOUND) continue;
+                if (result.error() != ErrorCode::REPLICA_IS_NOT_READY) {
+                    throw std::runtime_error("BatchGetReplicaListReadOnly: " +
+                                             mooncake::toString(result.error()));
+                }
+                ++counts.not_ready;
+                continue;
             }
+            if (result->replicas.empty()) {
+                throw std::runtime_error("BatchGetReplicaListReadOnly: empty replica list");
+            }
+            const auto plan =
+                metadata_bench::PlanRead(keys[i], *result, local_endpoints_);
+            if (!plan) {
+                ++counts.not_ready;
+                continue;
+            }
+            if (!plan->source.bytes) {
+                throw std::runtime_error("Invalid read descriptor size for " + keys[i]);
+            }
+            counts.plans.Add(plan->key, plan->source, plan->advertised_lease_ttl_ms,
+                             plan->object_checksum);
         }
-        return hits;
+        return counts;
     }
 
    private:
@@ -153,145 +207,328 @@ class Client {
         }
     }
 
-    void Revoke(const std::vector<std::string>& keys) {
+    void Revoke(const std::vector<std::string>& keys, bool overwrite) {
         if (keys.empty()) return;
-        const auto results = rpc_.BatchPutRevoke(keys, ReplicaType::MEMORY);
-        CheckSize("BatchPutRevoke", keys.size(), results.size());
+        const char* operation = overwrite ? "BatchUpsertRevoke" : "BatchPutRevoke";
+        const auto results = overwrite ? rpc_.BatchUpsertRevoke(keys)
+                                       : rpc_.BatchPutRevoke(keys, ReplicaType::MEMORY);
+        CheckSize(operation, keys.size(), results.size());
         for (const auto& result : results) {
             if (!result) {
-                LOG(WARNING) << "BatchPutRevoke: "
-                             << mooncake::toString(result.error());
+                LOG(WARNING) << operation << ": " << mooncake::toString(result.error());
             }
         }
     }
 
     mooncake::MasterClient rpc_;
     mooncake::Segment segment_;
+    std::unordered_set<std::string> local_endpoints_;
 };
 
-struct Samples {
-    uint64_t hits = 0;
-    std::vector<double> latency_us;
-    Clock::time_point last_completion;
+struct Counts {
+    uint64_t puts;
+    uint64_t gets;
 };
 
-void RunPhase(const std::vector<std::unique_ptr<Client>>& clients, bool put,
-              uint64_t count, uint64_t rate, uint64_t get_end,
-              std::atomic<bool>& failed) {
-    if (!count) return;
-    const auto interval =
-        rate ? std::chrono::ceil<Clock::duration>(
-                   std::chrono::duration<double>(1.0 / rate))
-             : Clock::duration::zero();
-    std::mutex scheduler;
-    auto next = Clock::now();
-    const auto begin = next;
-    std::vector<std::future<Samples>> workers;
+Counts MeasuredCounts() {
+    const auto explicit_flag = [](const char* flag) {
+        return !gflags::GetCommandLineFlagInfoOrDie(flag).is_default;
+    };
+    if (!FLAGS_batches) {
+        if (explicit_flag("read_percent")) {
+            throw std::invalid_argument("--read_percent requires positive --batches");
+        }
+        return {FLAGS_puts, FLAGS_gets};
+    }
+    if (FLAGS_read_percent > 100 || explicit_flag("puts") ||
+        explicit_flag("gets")) {
+        throw std::invalid_argument(
+            "Use --batches with --read_percent in [0, 100], or --puts/--gets");
+    }
+    const auto gets = FLAGS_batches / 100 * FLAGS_read_percent +
+                      (FLAGS_batches % 100 * FLAGS_read_percent + 50) / 100;
+    return {FLAGS_batches - gets, gets};
+}
+
+uint64_t BatchesForClient(uint64_t total, size_t client, size_t clients) {
+    return total / clients + (client < total % clients ? 1 : 0);
+}
+
+using Clients = std::vector<std::unique_ptr<Client>>;
+
+template <typename Work>
+void RunClients(const Clients& clients, std::atomic<bool>& failed, Work work) {
+    std::vector<std::future<void>> workers;
+    workers.reserve(clients.size());
     for (size_t client = 0; client < clients.size(); ++client) {
         workers.push_back(std::async(std::launch::async, [&, client] {
-            Samples samples;
             try {
-                std::vector<std::string> keys;
-                keys.reserve(FLAGS_batch_size);
-                std::uniform_int_distribution<uint64_t> query(
-                    put ? 0 : FLAGS_get_begin, put ? 0 : get_end - 1);
-                std::mt19937_64 rng;
-                rng.seed(FLAGS_seed + client);
-                for (uint64_t id = client; id < count && !failed.load();) {
-                    keys.clear();
-                    for (uint32_t i = 0; i < FLAGS_batch_size; ++i) {
-                        keys.push_back(Key(put ? id * FLAGS_batch_size + i
-                                               : query(rng)));
-                    }
-                    if (rate) {
-                        std::lock_guard lock(scheduler);
-                        if (failed.load()) break;
-                        std::this_thread::sleep_until(next);
-                        if (failed.load()) break;
-                        next = Clock::now() + interval;
-                    }
-                    const auto start = Clock::now();
-                    samples.hits += put ? clients[client]->Put(keys)
-                                        : clients[client]->Get(keys);
-                    samples.last_completion = Clock::now();
-                    samples.latency_us.push_back(
-                        std::chrono::duration<double, std::micro>(
-                            samples.last_completion - start)
-                            .count());
-                    if (count - id <= clients.size()) break;
-                    id += clients.size();
-                }
+                work(client, *clients[client]);
             } catch (...) {
                 failed.store(true);
                 throw;
             }
-            return samples;
         }));
     }
-    Samples summary;
-    for (auto& worker : workers) {
-        auto samples = worker.get();
-        summary.hits += samples.hits;
-        summary.last_completion =
-            std::max(summary.last_completion, samples.last_completion);
-        summary.latency_us.insert(summary.latency_us.end(),
-                                  samples.latency_us.begin(),
-                                  samples.latency_us.end());
-    }
-    if (failed.load() || summary.latency_us.size() != count) {
+    for (auto& worker : workers) worker.get();
+    if (failed.load()) {
         throw std::runtime_error("phase stopped before all batches completed");
     }
-    const double elapsed =
-        std::chrono::duration<double>(summary.last_completion - begin).count();
-    std::sort(summary.latency_us.begin(), summary.latency_us.end());
+}
+
+uint64_t PrefilledKeysForClient(size_t index, size_t clients) {
+    const auto full_batches = FLAGS_prefill_keys / FLAGS_batch_size;
+    const auto tail = index == full_batches % clients
+                          ? FLAGS_prefill_keys % FLAGS_batch_size
+                          : 0;
+    return BatchesForClient(full_batches, index, clients) * FLAGS_batch_size + tail;
+}
+
+void MakeKeys(std::vector<std::string>& keys, const std::vector<uint64_t>& ids) {
+    keys.clear();
+    for (const auto id : ids) keys.push_back(Key(id));
+}
+
+void Prefill(const Clients& clients, uint64_t batches,
+             std::vector<uintptr_t>& addresses,
+             std::atomic<bool>& failed) {
+    if (!batches) return;
+    RunClients(clients, failed, [&](size_t index, Client& client) {
+        std::vector<std::string> keys;
+        keys.reserve(FLAGS_batch_size);
+        std::vector<uint64_t> ids;
+        ids.reserve(FLAGS_batch_size);
+        for (uint64_t i = 0, n = BatchesForClient(batches, index, clients.size());
+             i < n && !failed.load(); ++i) {
+            const auto first = (i * clients.size() + index) * FLAGS_batch_size;
+            const auto count = std::min<uint64_t>(FLAGS_batch_size,
+                                                  FLAGS_prefill_keys - first);
+            ids.clear();
+            for (uint64_t j = 0; j < count; ++j) ids.push_back(first + j);
+            MakeKeys(keys, ids);
+            client.Write(keys, ids, addresses, false);
+        }
+    });
+    std::cout << "PREFILL keys=" << FLAGS_prefill_keys << std::endl;
+}
+
+class Pacer {
+   public:
+    explicit Pacer(uint64_t rate)
+        : interval_(rate ? std::chrono::ceil<Clock::duration>(
+                               std::chrono::duration<double>(1.0 / rate))
+                         : Clock::duration::zero()) {}
+
+    void Wait(const std::atomic<bool>& failed) {
+        if (interval_ == Clock::duration::zero()) return;
+        std::lock_guard lock(mutex_);
+        if (failed.load()) return;
+        std::this_thread::sleep_until(next_);
+        next_ = Clock::now() + interval_;
+    }
+
+   private:
+    Clock::duration interval_;
+    Clock::time_point next_;
+    std::mutex mutex_;
+};
+
+struct Samples {
+    uint64_t not_ready = 0;
+    PlanStats plans;
+    std::vector<double> latency_us;
+};
+
+struct ClientSamples {
+    Samples put;
+    Samples get;
+    Clock::time_point last_completion;
+};
+
+uint64_t MasterRss() {
+    std::ifstream status("/proc/" + std::to_string(FLAGS_master_pid) + "/status");
+    std::string field;
+    while (status >> field) {
+        if (field == "VmRSS:") {
+            uint64_t kib;
+            if (status >> kib) return kib;
+            break;
+        }
+        status.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    }
+    throw std::runtime_error("Cannot read Master VmRSS for PID " +
+                             std::to_string(FLAGS_master_pid));
+}
+
+void PrintSamples(bool put, Samples& samples, uint64_t count, double elapsed) {
+    if (!count) return;
+    std::sort(samples.latency_us.begin(), samples.latency_us.end());
     const auto percentile = [&](size_t pct) {
-        const size_t n = summary.latency_us.size();
+        const size_t n = samples.latency_us.size();
         const size_t rank = n / 100 * pct + (n % 100 * pct + 99) / 100;
-        return summary.latency_us[rank - 1];
+        return samples.latency_us[rank - 1];
     };
     std::cout << (put ? "PUT" : "GET") << " batches=" << count
               << " keys=" << count * FLAGS_batch_size
-              << (put ? " committed=" : " hits=") << summary.hits;
+              << (put ? " committed=" : " hits=") << samples.plans.count;
     if (!put) {
-        std::cout << " misses=" << count * FLAGS_batch_size - summary.hits;
+        std::cout << " misses=" << count * FLAGS_batch_size - samples.plans.count
+                  << " not_ready=" << samples.not_ready;
+    } else {
+        std::cout << " in_place=" << samples.plans.count;
     }
     std::cout << " seconds=" << elapsed << " batches/s=" << count / elapsed
               << " p50_us=" << percentile(50) << " p95_us=" << percentile(95)
-              << " p99_us=" << percentile(99) << std::endl;
+              << " p99_us=" << percentile(99)
+              << " planned=" << samples.plans.count
+              << " planned_bytes=" << samples.plans.bytes
+              << " descriptor_digest=" << samples.plans.digest << std::endl;
+}
+
+void RunMixed(const Clients& clients, Counts count, uint64_t get_end,
+              std::vector<uintptr_t>& addresses,
+              std::atomic<bool>& failed) {
+    std::vector<ClientSamples> results(clients.size());
+    Pacer put_pacer(FLAGS_put_rate);
+    Pacer get_pacer(FLAGS_get_rate);
+    const auto rss_begin = FLAGS_master_pid ? MasterRss() : 0;
+    const auto begin = Clock::now();
+    RunClients(clients, failed, [&](size_t index, Client& client) {
+        auto& result = results[index];
+        const auto puts = BatchesForClient(count.puts, index, clients.size());
+        const auto gets = BatchesForClient(count.gets, index, clients.size());
+        const auto owned_keys = PrefilledKeysForClient(index, clients.size());
+        std::vector<uint64_t> ids;
+        std::unordered_set<uint64_t> selected;
+        if (puts) {
+            ids.reserve(FLAGS_batch_size);
+            selected.reserve(FLAGS_batch_size);
+        }
+        std::mt19937_64 rng(FLAGS_seed + index);
+        std::uniform_int_distribution<uint64_t> query(
+            gets ? FLAGS_get_begin : 0, gets ? get_end - 1 : 0);
+        uint64_t put_id = 0;
+        uint64_t get_id = 0;
+        // Spread exact read/write quotas evenly through each client's stream.
+        uint64_t read_credit = puts / 2;
+        while ((put_id < puts || get_id < gets) && !failed.load()) {
+            const bool read = get_id < gets &&
+                              (put_id == puts || read_credit >= puts);
+            (read ? get_pacer : put_pacer).Wait(failed);
+            if (failed.load()) break;
+            auto& samples = read ? result.get : result.put;
+            const auto start = Clock::now();
+            {
+                std::vector<std::string> keys;
+                keys.reserve(FLAGS_batch_size);
+                if (read) {
+                    if (put_id < puts) read_credit -= puts;
+                    ++get_id;
+                    for (uint32_t i = 0; i < FLAGS_batch_size; ++i) {
+                        keys.push_back(Key(query(rng)));
+                    }
+                    const auto response = client.Get(keys);
+                    samples.plans.Merge(response.plans);
+                    samples.not_ready += response.not_ready;
+                } else {
+                    if (get_id < gets) read_credit += gets;
+                    ++put_id;
+                    ids.clear();
+                    selected.clear();
+                    // Sample without replacement from this writer's prefill partition.
+                    for (auto j = owned_keys - FLAGS_batch_size; j < owned_keys; ++j) {
+                        const auto candidate =
+                            std::uniform_int_distribution<uint64_t>(0, j)(rng);
+                        const auto id = selected.contains(candidate) ? j : candidate;
+                        selected.insert(id);
+                        const auto batch = id / FLAGS_batch_size * clients.size() + index;
+                        ids.push_back(batch * FLAGS_batch_size + id % FLAGS_batch_size);
+                    }
+                    MakeKeys(keys, ids);
+                    samples.plans.Merge(client.Write(keys, ids, addresses, true));
+                }
+            }
+            result.last_completion = Clock::now();
+            samples.latency_us.push_back(std::chrono::duration<double, std::micro>(
+                                             result.last_completion - start)
+                                             .count());
+        }
+    });
+    const auto rss_end = FLAGS_master_pid ? MasterRss() : 0;
+    Samples put;
+    Samples get;
+    auto last_completion = begin;
+    const auto merge = [](Samples& total, const Samples& part) {
+        total.plans.Merge(part.plans);
+        total.not_ready += part.not_ready;
+        total.latency_us.insert(total.latency_us.end(),
+                                part.latency_us.begin(), part.latency_us.end());
+    };
+    for (const auto& result : results) {
+        merge(put, result.put);
+        merge(get, result.get);
+        last_completion = std::max(last_completion, result.last_completion);
+    }
+    if (put.latency_us.size() != count.puts || get.latency_us.size() != count.gets) {
+        throw std::runtime_error("mixed phase did not complete the planned counts");
+    }
+    const double elapsed =
+        std::chrono::duration<double>(last_completion - begin).count();
+    const auto total = count.puts + count.gets;
+    std::cout << "MIXED batches=" << total << " put_batches=" << count.puts
+              << " get_batches=" << count.gets << " seconds=" << elapsed
+              << " batches/s=" << total / elapsed << std::endl;
+    PrintSamples(true, put, count.puts, elapsed);
+    PrintSamples(false, get, count.gets, elapsed);
+    if (FLAGS_master_pid) {
+        std::cout << "master_rss_mixed_begin_kib=" << rss_begin
+                  << " master_rss_mixed_end_kib=" << rss_end << std::endl;
+    }
 }
 }  // namespace
 
 int main(int argc, char** argv) {
     google::InitGoogleLogging(argv[0]);
-    gflags::SetUsageMessage("Run phased Put/Get metadata RPCs against a fresh Master.");
+    gflags::SetUsageMessage("Prefill a Master, then measure in-place Upserts and read-only Gets.");
     gflags::ParseCommandLineFlags(&argc, &argv, true);
     try {
+        const auto count = MeasuredCounts();
         if (argc != 1 || !FLAGS_clients || !FLAGS_batch_size ||
-            !FLAGS_object_bytes || (!FLAGS_puts && !FLAGS_gets)) {
+            !FLAGS_object_bytes || (!count.puts && !count.gets)) {
             throw std::invalid_argument(
                 "clients, batch_size and object_bytes must be positive; "
                 "at least one of puts or gets must be positive; no positional arguments");
         }
-        ValidateCount(FLAGS_puts, FLAGS_batch_size);
-        ValidateCount(FLAGS_gets, FLAGS_batch_size);
-        const auto written_keys = FLAGS_puts * FLAGS_batch_size;
-        const auto get_end = FLAGS_get_end ? FLAGS_get_end : written_keys;
-        if (FLAGS_gets && FLAGS_get_begin >= get_end) {
+        ValidateCount(count.puts, FLAGS_batch_size);
+        ValidateCount(count.gets, FLAGS_batch_size);
+        if (count.puts > std::numeric_limits<uint64_t>::max() - count.gets) {
+            throw std::invalid_argument("mixed batch count overflows");
+        }
+        const auto writers = std::min<uint64_t>(count.puts, FLAGS_clients);
+        if (writers && PrefilledKeysForClient(writers - 1, FLAGS_clients) <
+                           FLAGS_batch_size) {
+            throw std::invalid_argument("each writer needs a full batch of prefilled keys; "
+                                        "raise --prefill_keys or lower --clients or --batch_size");
+        }
+        const auto get_end = FLAGS_get_end ? FLAGS_get_end : FLAGS_prefill_keys;
+        if (count.gets && FLAGS_get_begin >= get_end) {
             throw std::invalid_argument("Get requires a nonempty [get_begin, get_end)");
         }
         const auto max_segment =
             (std::numeric_limits<uintptr_t>::max() - kBase) / FLAGS_clients;
-        const auto client_batches =
-            FLAGS_puts / FLAGS_clients + (FLAGS_puts % FLAGS_clients != 0);
-        const auto client_keys = client_batches * FLAGS_batch_size;
+        const auto prefill_batches = FLAGS_prefill_keys / FLAGS_batch_size +
+                                     (FLAGS_prefill_keys % FLAGS_batch_size != 0);
+        const auto client_keys = PrefilledKeysForClient(0, FLAGS_clients);
         if (max_segment < kGiB ||
             client_keys > (max_segment / 2) / FLAGS_object_bytes) {
             throw std::invalid_argument("virtual segment address range overflows");
         }
-        // Each client owns every Nth Put batch; leave headroom in its segment.
+        // Only prefill allocates space; measured writes must reuse it.
         const auto segment_bytes =
             std::max<uint64_t>(kGiB, 2 * client_keys * FLAGS_object_bytes);
-        std::vector<std::unique_ptr<Client>> clients;
+        std::vector<uintptr_t> addresses;
+        if (writers) addresses.resize(FLAGS_prefill_keys);
+        Clients clients;
         for (uint32_t i = 0; i < FLAGS_clients; ++i) {
             clients.push_back(std::make_unique<Client>(i, segment_bytes));
         }
@@ -319,8 +556,8 @@ int main(int argc, char** argv) {
                   << FLAGS_get_begin << ',' << get_end << ") put_rate="
                   << FLAGS_put_rate << " get_rate=" << FLAGS_get_rate
                   << " virtual_bytes_per_client=" << segment_bytes << std::endl;
-        RunPhase(clients, true, FLAGS_puts, FLAGS_put_rate, get_end, failed);
-        RunPhase(clients, false, FLAGS_gets, FLAGS_get_rate, get_end, failed);
+        Prefill(clients, prefill_batches, addresses, failed);
+        RunMixed(clients, count, get_end, addresses, failed);
         heartbeat.request_stop();
         heartbeat.join();
         return failed.load() ? 1 : 0;
