@@ -94,12 +94,19 @@ bash benchmarks/mooncake_metadata/run.sh third_party/mooncake/build-metadata \
   capacity-driven eviction, or any payload access, copy, or transfer.
   Linux Master RSS is sampled at the start and end of the mixed phase,
   not reported as a whole-run peak.
+- The `CPU process=master` and `CPU process=client` lines report separate
+  process-wide `user_pct`, `system_pct`, and `cpu_pct` from Linux
+  `/proc/<pid>/stat` deltas. `100%` means one logical CPU. The CPU window
+  covers launching and joining the mixed-phase workers, including pacing
+  waits in the wall-time denominator, but excludes prefill and result
+  aggregation. `window_seconds` may therefore be slightly larger than
+  `MIXED seconds`. Use a longer run for stable estimates at tick granularity.
 - The launcher uses `curl` for readiness. Use `MASTER_PORT`, `METRICS_PORT`, or
   `MASTER_RPC_THREADS` to override the defaults; `MASTER_LOG` sets the log path.
 
 Run `bash benchmarks/mooncake_metadata/smoke.sh third_party/mooncake/build-metadata`
 to check prefill isolation, fixed-key overwrites, mixed batch counts, measured
-pacing, plan counters, automatic and explicit query ranges, RSS, and Get-only
+pacing, plan counters, automatic and explicit query ranges, RSS, CPU, and Get-only
 misses with real RPCs. With
 `BUILD_UNIT_TESTS=ON`, build `ucm_mooncake_descriptor_plan_test` and run
 `ctest --test-dir third_party/mooncake/build-metadata -R '^ucm_mooncake_descriptor_plan_test$'`

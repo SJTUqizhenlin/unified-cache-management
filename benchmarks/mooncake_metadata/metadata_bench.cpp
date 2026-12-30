@@ -14,18 +14,21 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
 #include <vector>
 
+#include <unistd.h>
+
 #include "descriptor_plan.h"
 #include "master_client.h"
 #include "workload_keys.h"
 
 DEFINE_string(master, "127.0.0.1:50051", "Master RPC address");
-DEFINE_uint32(master_pid, 0, "Local Master PID for phase-boundary RSS readings");
+DEFINE_uint32(master_pid, 0, "Local Master PID for phase-boundary RSS and CPU readings");
 DEFINE_uint32(clients, 4, "Logical clients (one virtual segment each)");
 DEFINE_uint64(prefill_keys, 1000000, "Unique keys to insert before measurement");
 DEFINE_uint64(batches, 0, "Mixed batches; 0 uses --puts and --gets");
@@ -347,6 +350,42 @@ struct ClientSamples {
     Clock::time_point last_completion;
 };
 
+struct CpuTicks {
+    uint64_t user = 0;
+    uint64_t system = 0;
+};
+
+CpuTicks ReadCpuTicks(const std::string& stat_path) {
+    std::ifstream stat(stat_path);
+    std::string line;
+    std::getline(stat, line);
+    // comm may contain spaces and parentheses. The next token is field 3.
+    const auto comm_end = line.rfind(')');
+    if (comm_end != std::string::npos) {
+        std::istringstream fields(line.substr(comm_end + 1));
+        std::string skipped;
+        for (int field = 3; field < 14; ++field) fields >> skipped;
+        CpuTicks ticks;
+        if (fields >> ticks.user >> ticks.system) return ticks;
+    }
+    throw std::runtime_error("Cannot read process CPU times from " + stat_path);
+}
+
+void PrintCpuUsage(const char* process, long pid, CpuTicks begin, CpuTicks end,
+                   long ticks_per_second, double seconds) {
+    if (end.user < begin.user || end.system < begin.system || seconds <= 0) {
+        throw std::runtime_error("Invalid CPU measurement for " +
+                                 std::string(process));
+    }
+    const double scale = 100.0 / (ticks_per_second * seconds);
+    const double user = (end.user - begin.user) * scale;
+    const double system = (end.system - begin.system) * scale;
+    std::cout << "CPU process=" << process << " pid=" << pid
+              << " window_seconds=" << seconds << " user_pct=" << user
+              << " system_pct=" << system << " cpu_pct=" << user + system
+              << std::endl;
+}
+
 uint64_t MasterRss() {
     std::ifstream status("/proc/" + std::to_string(FLAGS_master_pid) + "/status");
     std::string field;
@@ -393,7 +432,14 @@ void RunMixed(const Clients& clients, Counts count, uint64_t get_end,
     std::vector<ClientSamples> results(clients.size());
     Pacer put_pacer(FLAGS_put_rate);
     Pacer get_pacer(FLAGS_get_rate);
+    const long ticks_per_second = sysconf(_SC_CLK_TCK);
+    if (ticks_per_second <= 0) {
+        throw std::runtime_error("Cannot read clock ticks per second");
+    }
+    const auto master_stat = "/proc/" + std::to_string(FLAGS_master_pid) + "/stat";
     const auto rss_begin = FLAGS_master_pid ? MasterRss() : 0;
+    const auto master_cpu_begin = FLAGS_master_pid ? ReadCpuTicks(master_stat) : CpuTicks{};
+    const auto client_cpu_begin = ReadCpuTicks("/proc/self/stat");
     const auto begin = Clock::now();
     RunClients(clients, failed, [&](size_t index, Client& client) {
         auto& result = results[index];
@@ -456,6 +502,9 @@ void RunMixed(const Clients& clients, Counts count, uint64_t get_end,
                                              .count());
         }
     });
+    const auto cpu_end = Clock::now();
+    const auto client_cpu_end = ReadCpuTicks("/proc/self/stat");
+    const auto master_cpu_end = FLAGS_master_pid ? ReadCpuTicks(master_stat) : CpuTicks{};
     const auto rss_end = FLAGS_master_pid ? MasterRss() : 0;
     Samples put;
     Samples get;
@@ -482,7 +531,12 @@ void RunMixed(const Clients& clients, Counts count, uint64_t get_end,
               << " batches/s=" << total / elapsed << std::endl;
     PrintSamples(true, put, count.puts, elapsed);
     PrintSamples(false, get, count.gets, elapsed);
+    const double cpu_seconds = std::chrono::duration<double>(cpu_end - begin).count();
+    PrintCpuUsage("client", getpid(), client_cpu_begin, client_cpu_end,
+                  ticks_per_second, cpu_seconds);
     if (FLAGS_master_pid) {
+        PrintCpuUsage("master", FLAGS_master_pid, master_cpu_begin, master_cpu_end,
+                      ticks_per_second, cpu_seconds);
         std::cout << "master_rss_mixed_begin_kib=" << rss_begin
                   << " master_rss_mixed_end_kib=" << rss_end << std::endl;
     }

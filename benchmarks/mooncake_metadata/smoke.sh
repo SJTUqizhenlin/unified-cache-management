@@ -41,7 +41,27 @@ awk '
         if (hits[2] + not_ready[2] == 28 && misses[2] == not_ready[2] &&
             planned == hits[2] && bytes == 1024 * planned) reads++
     }
-    END { if (checked != 1 || reads != 1) exit 1 }
+    $1 == "CPU" {
+        split($2, process, "=")
+        split($3, pid, "=")
+        split($4, window, "=")
+        split($5, user, "=")
+        split($6, kernel, "=")
+        split($7, total, "=")
+        number = "^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$"
+        if ($2 !~ /^process=(master|client)$/ || $3 !~ /^pid=[1-9][0-9]*$/ ||
+            $4 !~ /^window_seconds=/ || window[2] + 0 < 0.3 ||
+            $5 !~ /^user_pct=/ || user[2] !~ number ||
+            $6 !~ /^system_pct=/ || kernel[2] !~ number ||
+            $7 !~ /^cpu_pct=/ || total[2] !~ number) exit 1
+        error = user[2] + kernel[2] - total[2]
+        if (error < -0.01 || error > 0.01 || process[2] in pids) exit 1
+        pids[process[2]] = pid[2]
+    }
+    END {
+        if (checked != 1 || reads != 1 || !("master" in pids) ||
+            !("client" in pids) || pids["master"] == pids["client"]) exit 1
+    }
 ' <<<"$result"
 
 result=$(bash "$launcher" "$1" --clients=2 --prefill_keys=20 --puts=0 \
