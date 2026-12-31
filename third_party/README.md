@@ -101,8 +101,13 @@ bash benchmarks/mooncake_metadata/run.sh third_party/mooncake/build-metadata \
   waits in the wall-time denominator, but excludes prefill and result
   aggregation. `window_seconds` may therefore be slightly larger than
   `MIXED seconds`. Use a longer run for stable estimates at tick granularity.
-- The launcher uses `curl` for readiness. Use `MASTER_PORT`, `METRICS_PORT`, or
-  `MASTER_RPC_THREADS` to override the defaults; `MASTER_LOG` sets the log path.
+- The launcher uses `curl` for readiness. Use `MASTER_PORT` and `METRICS_PORT`
+  to override the ports; `MASTER_LOG` sets the log path. `MASTER_RPC_THREADS`
+  defaults to `16` and sets the Master RPC I/O thread count. The benchmark
+  process's shared RPC I/O pool defaults to the same setting; set
+  `MC_STORE_RPC_CLIENT_IO_THREADS` explicitly to tune it independently (for
+  example, `MASTER_RPC_THREADS=32 MC_STORE_RPC_CLIENT_IO_THREADS=16`).
+  Use positive values to fix both thread counts in a comparison.
 
 Run `bash benchmarks/mooncake_metadata/smoke.sh third_party/mooncake/build-metadata`
 to check prefill isolation, fixed-key overwrites, mixed batch counts, measured

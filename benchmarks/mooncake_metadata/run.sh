@@ -12,7 +12,9 @@ Flags: --clients=N --prefill_keys=N --batch_size=N --key_bytes=N
 Defaults: key_bytes=64; unset or zero get_end follows prefill_keys.
 Reports separate Master and client CPU percentages for the mixed phase.
 Environment: MASTER_PORT (50051), METRICS_PORT (51051),
-             MASTER_RPC_THREADS (16), MASTER_LOG (a temporary file by default)
+             MASTER_RPC_THREADS (16),
+             MC_STORE_RPC_CLIENT_IO_THREADS (defaults to MASTER_RPC_THREADS),
+             MASTER_LOG (a temporary file by default)
 EOF
 }
 
@@ -67,8 +69,12 @@ if [[ "$master_port" == "$metrics_port" ]]; then
 fi
 
 export MC_RPC_PROTOCOL=tcp
+master_rpc_threads=${MASTER_RPC_THREADS:-16}
+client_rpc_io_threads=${MC_STORE_RPC_CLIENT_IO_THREADS:-$master_rpc_threads}
 master_log=${MASTER_LOG:-$(mktemp "${TMPDIR:-/tmp}/mooncake-master.XXXXXX")}
 printf 'Master log: %s\n' "$master_log" >&2
+printf 'RPC thread settings: master=%s client_io=%s\n' \
+    "$master_rpc_threads" "$client_rpc_io_threads" >&2
 master_pid=
 bench_pid=
 cleanup() {
@@ -88,7 +94,7 @@ trap 'exit 143' TERM
 "$master" --rpc_address=127.0.0.1 --rpc_port="$master_port" \
     --metrics_host=127.0.0.1 --metrics_port="$metrics_port" \
     --enable_metric_reporting=true --enable_ha=false --enable_offload=false \
-    --rpc_thread_num="${MASTER_RPC_THREADS:-16}" --memory_allocator=offset \
+    --rpc_thread_num="$master_rpc_threads" --memory_allocator=offset \
     --eviction_high_watermark_ratio=1.0 >"$master_log" 2>&1 &
 master_pid=$!
 
@@ -109,7 +115,8 @@ if (( ! ready )); then
     exit 1
 fi
 
-"$benchmark" --master="127.0.0.1:$master_port" --master_pid="$master_pid" "$@" &
+MC_STORE_RPC_CLIENT_IO_THREADS="$client_rpc_io_threads" \
+    "$benchmark" --master="127.0.0.1:$master_port" --master_pid="$master_pid" "$@" &
 bench_pid=$!
 status=0
 wait "$bench_pid" || status=$?
